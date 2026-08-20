@@ -1,0 +1,12 @@
+torch
+transformers
+vllm
+pydantic
+pyyaml
+pandas
+numpy
+scipy
+statsmodels
+matplotlib
+typer
+rich
