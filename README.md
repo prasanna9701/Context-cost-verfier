@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Context Cost Verifier (`ccv`)
 
 Shrinking an LLM prompt does not always make it cheaper. Output tokens are the expensive part of inference, and a model given less context often **writes longer answers** and **gets more of them wrong**. `ccv` measures that trade-off *before* a context change ships:
@@ -178,3 +179,9 @@ It needs the Qwen2.5-0.5B and Llama-3.1 tokenizers from the Hugging Face Hub (do
 MIT (see `LICENSE`). Bundled third-party components and model licenses are listed in `NOTICE`.
 
 Undergraduate major project by L. Prasanna, Shashank and K. Mmohith (IV B.Tech CSE-IDDMP), under the guidance of Dr. G. Vijayakumari.
+=======
+# Context Cost Verifier (CCV)
+
+Context Cost Verifier (CCV) is an open-source command-line tool and benchmarking framework designed to measure real cost and accuracy trade-offs before context changes are deployed in production.
+# Context-cost-verfier
+>>>>>>> 59030101c30ce38e5a51fab372135217007b78c7
