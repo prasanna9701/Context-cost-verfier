@@ -68,7 +68,35 @@ def main(argv=None):
     z.add_argument("--bench", type=Path, default=Path("benchmark"))
     z.add_argument("--out", type=Path, default=Path("analysis"))
 
+    api_p = sub.add_parser("api", help="start the HTTP API server for external apps")
+    api_p.add_argument("--port", type=int, default=8000, help="port to listen on (default 8000)")
+    api_p.add_argument("--host", default="0.0.0.0", help="host address (default 0.0.0.0)")
+
+    v_p = sub.add_parser("cost", help="calculate exact prompt cost and segment attribution for a query")
+    v_p.add_argument("--query", required=True, help="user query")
+    v_p.add_argument("--system", default="", help="system prompt")
+    v_p.add_argument("--retrieved", default="", help="retrieved context / documents")
+    v_p.add_argument("--model", default="qwen2.5-7b", help="model name (e.g. qwen2.5-7b, gpt-4o, claude-3-5-sonnet)")
+    v_p.add_argument("--output-tokens", type=int, default=150, help="expected output tokens")
+
     args = p.parse_args(argv)
+
+    if args.cmd == "api":
+        from .server import run_server
+        run_server(port=args.port, host=args.host)
+        return
+
+    if args.cmd == "cost":
+        from .verifier import calculate_prompt_cost
+        report = calculate_prompt_cost(
+            segments={"system": args.system, "retrieved": args.retrieved},
+            query=args.query,
+            model=args.model,
+            expected_output_tokens=args.output_tokens,
+        )
+        print(report.summary())
+        return
+
 
     if args.cmd == "serve":
         cmd = serve_command(args.model, args.port, args.extra)

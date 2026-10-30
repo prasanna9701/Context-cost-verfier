@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "prompt-cost-tester"
+version = "0.1.0"
+description = "Test project demonstrating how to use context-cost-verifier as an extension to calculate prompt costs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "context-cost-verifier",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
