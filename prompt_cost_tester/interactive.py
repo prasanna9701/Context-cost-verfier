@@ -7,90 +7,344 @@ example templates and interactive session history tracking.
 """
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Union
 from ccv import PromptCostVerifier, PRICING_CATALOG, CostReport
 
-PRELOADED_EXAMPLES = {
-    "1": {
-        "name": "SynCare Clinical Decision Support",
-        "description": "Medical assistant prompt with clinical guidelines, EHR records, few-shot JSON format, and doctor chat history.",
-        "model": "gpt-4o-mini",
-        "system": "You are SynCare AI, a clinical decision support assistant.",
-        "instructions": (
-            "Review the patient EHR documents below. "
-            "Highlight any abnormal vitals or drug interactions. "
-            "Respond in structured JSON format with 'findings' and 'recommendations'."
-        ),
-        "examples": (
-            "User: Check vitals for patient.\n"
-            "AI: {\"findings\": \"BP 142/92 mmHg (Stage 2 HTN), Fasting glucose 118 mg/dL (Pre-diabetes)\", "
-            "\"recommendations\": \"Review antihypertensive dosage; lifestyle counseling\"}"
-        ),
-        "retrieved": (
-            "Patient: 54yo male. BP: 142/92 mmHg. Fasting glucose: 118 mg/dL. "
-            "Current medication: Lisinopril 10mg daily, Metformin 500mg BID. "
-            "ACC/AHA Guidelines: Initiate dual antihypertensive therapy if Stage 2 BP goal is not achieved within 4 weeks."
-        ),
-        "history": [
-            {"role": "user", "content": "Doctor started review for patient vitals today."},
-            {"role": "assistant", "content": "I have loaded today's lab results and medication logs. What specific query do you have?"}
-        ],
-        "query": "Does this patient require a medication adjustment for blood pressure?",
-        "expected_output_tokens": 200,
-        "monthly_requests": 50000,
+PRODUCT_CATALOG = [
+    {
+        "name": "SmartWatch Pro X1",
+        "keywords": ("smartwatch pro x1", "smartwatch", "pro x1", "watch"),
+        "policy": "30-day return window from delivery. Must include original box and magnetic charger. Free returns if defective; 15% restocking fee if opened without defect.",
     },
+    {
+        "name": "NoiseCancel Studio Headphones",
+        "keywords": ("noisecancel studio headphones", "noisecancel", "headphones", "headset"),
+        "policy": "45-day return window for a full refund with a free prepaid return label. Ear cushions and headband must be clean and undamaged.",
+    },
+    {
+        "name": "UltraBook Air 14 Laptop",
+        "keywords": ("ultrabook air 14 laptop", "ultrabook", "air 14", "laptop"),
+        "policy": "14-day return window. Must have no physical or liquid damage and be factory-reset with Find My Device disabled. 10% restocking fee applies to opened non-defective units.",
+    },
+    {
+        "name": "EspressoMax Home Brewer",
+        "keywords": ("espressomax home brewer", "espressomax", "brewer", "espresso", "coffee"),
+        "policy": "30-day return window only if unused and sealed in original packaging. Once opened or brewed, it is not eligible for refund and is covered only by a 1-year warranty exchange.",
+    },
+    {
+        "name": "ErgoMesh Office Chair",
+        "keywords": ("ergomesh office chair", "ergomesh", "office chair", "chair"),
+        "policy": "60-day trial and return window. Customer pays a $25 return pickup fee unless the item arrived damaged or missing parts.",
+    },
+]
+
+_KB_TEXT = "Product Return Policy Knowledge Base:\n" + "\n".join(
+    f"{i}. {p['name']}: {p['policy']}" for i, p in enumerate(PRODUCT_CATALOG, 1)
+)
+
+PRELOADED_EXAMPLES = {
     "2": {
         "name": "Customer Support RAG Assistant",
-        "description": "Telecom customer support prompt with policy knowledge base, QA examples, and prior customer dialogue.",
-        "model": "gpt-4o-mini",
-        "system": "You are a courteous customer support assistant for Apex Telecom.",
-        "instructions": "Answer user questions using only the provided knowledge base articles. If unsure, offer to transfer to a live agent.",
+        "description": "Customer support prompt with 5 products, their return policies, QA examples, and prior customer dialogue.",
+        "model": "qwen2.5-7b",
+        "system": "You are a courteous customer support assistant for Apex Retail Store.",
+        "instructions": (
+            "Answer customer questions about products and their return policies using only the provided policy knowledge base. "
+            "State the exact return window, condition requirements, and any applicable fees. "
+            "If unsure, offer to transfer to a live agent."
+        ),
         "examples": (
-            "User: What is the return window for new handsets?\n"
-            "AI: Handsets can be returned within 30 days of purchase in original packaging with proof of purchase."
+            "User: Can I return the ErgoMesh Office Chair if I just don't find it comfortable?\n"
+            "AI: Yes. The ErgoMesh Office Chair has a 60-day trial and return window. "
+            "A $25 return pickup fee applies unless the chair arrived damaged or with missing parts."
         ),
-        "retrieved": (
-            "Knowledge Base Article #402: International Roaming Passes.\n"
-            "Passes cost $10/day for 2GB high-speed data across 140+ countries. "
-            "To activate, text ROAM to 5555 or toggle International Roaming under Account Settings."
-        ),
+        "retrieved": _KB_TEXT,
         "history": [
-            {"role": "user", "content": "Hello, I will be traveling to France next week on business."},
-            {"role": "assistant", "content": "Hello! We have convenient roaming packages for France. How can I help prepare your mobile plan?"}
+            {"role": "user", "content": "Hi, I placed an order last week for an UltraBook Air 14 Laptop and an EspressoMax Home Brewer."},
+            {"role": "assistant", "content": "Hello! I can help you check the return options for items in your order. Which product are you looking to return and what is its condition?"}
         ],
-        "query": "How much does the roaming pass cost per day and how do I activate it?",
+        "query": "I opened and tested the UltraBook Air 14 Laptop 10 days after delivery—can I return it, and what fee applies?",
         "expected_output_tokens": 120,
         "monthly_requests": 25000,
     },
-    "3": {
-        "name": "Code Refactoring & Performance Optimizer",
-        "description": "Developer assistant with system persona, optimization guidelines, few-shot code transformation, and chat context.",
-        "model": "claude-3-5-sonnet",
-        "system": "You are an expert systems software engineer specializing in Python performance optimization.",
-        "instructions": "Analyze code snippets for asymptotic complexity and memory efficiency. Suggest vectorized solutions.",
-        "examples": (
-            "User: Optimize sum of squares in Python loop.\n"
-            "AI: Use NumPy: np.sum(arr ** 2) or sum(x * x for x in arr) to avoid allocating intermediate lists."
-        ),
-        "retrieved": (
-            "def find_duplicates(items):\n"
-            "    seen = set()\n"
-            "    dups = []\n"
-            "    for x in items:\n"
-            "        if x in seen:\n"
-            "            dups.append(x)\n"
-            "        seen.add(x)\n"
-            "    return dups"
-        ),
-        "history": [
-            {"role": "user", "content": "I have an ETL pipeline with performance bottlenecks when processing 10M records."},
-            {"role": "assistant", "content": "Please share the relevant loop or helper function so I can identify hotspots."}
-        ],
-        "query": "How can I refactor find_duplicates for maximum speed and lower memory?",
-        "expected_output_tokens": 300,
-        "monthly_requests": 10000,
-    },
 }
+
+
+def _extract_products(text: str) -> List[str]:
+    """Returns names of products from PRODUCT_CATALOG mentioned in text."""
+    lower = text.lower()
+    return [
+        p["name"]
+        for p in PRODUCT_CATALOG
+        if any(re.search(rf"\b{re.escape(kw)}\b", lower) for kw in p["keywords"])
+    ]
+
+
+def assess_query_completeness(
+    query: str,
+    base_output_tokens: int,
+    history: Optional[List[Dict[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Checks query completeness against the KB and identifies missing details that inflate cost."""
+    lower = query.lower()
+
+    matched_products = _extract_products(query)
+    history_products = _extract_products(" ".join(m.get("content", "") for m in (history or [])))
+    asks_all_products = bool(re.search(r"\b(all|every|each|compare|list)\b.*\b(product|item|polic)", lower))
+    has_product = bool(matched_products) or asks_all_products
+
+    has_timeframe = bool(
+        re.search(r"\b\d+\s*(day|days|week|weeks|month|months|yr|year|years)\b", lower)
+        or re.search(r"\b(today|yesterday|last week|last month)\b", lower)
+    )
+    asks_policy_info = bool(
+        re.search(r"\b(what is|what's|tell me|explain|policy|window|fee|fees)\b", lower)
+        and not re.search(r"\b(can i|could i|may i|am i able to|eligible)\b", lower)
+    )
+    needs_timeframe = not asks_policy_info
+
+    has_condition = bool(
+        re.search(
+            r"\b(opened|unopened|sealed|unused|used|brewed|tested|defective|defect|"
+            r"damaged|damage|missing parts|no damage|undamaged|clean|factory[- ]reset|reset)\b",
+            lower,
+        )
+    )
+
+    warnings: List[str] = []
+    missing_fields: List[str] = []
+    cost_drivers: List[Dict[str, str]] = []
+
+    if not has_product:
+        missing_fields.append("product name")
+        warnings.append(
+            "Missing product name: none of the 5 products in the knowledge base were specified "
+            "(return windows vary from 14 to 60 days across products)."
+        )
+        cost_drivers.append({
+            "item": "Product name",
+            "reason": (
+                "Return windows (14-60 days) and fees vary across all 5 products. "
+                "Omitting it forces a multi-product explanation (+output tokens), a clarifying follow-up turn (~2x cost), "
+                "and prevents scoping retrieved context to 1 product."
+            ),
+        })
+    elif asks_all_products and not matched_products:
+        cost_drivers.append({
+            "item": "Single product focus",
+            "reason": (
+                "Asking about all products keeps all 5 policies in retrieved context and increases output length."
+            ),
+        })
+
+    if needs_timeframe and not has_timeframe:
+        missing_fields.append("return timeframe (days since delivery)")
+        warnings.append(
+            "Missing return timeframe: eligibility depends on days since delivery "
+            "(14, 30, 45, or 60 days depending on product)."
+        )
+        cost_drivers.append({
+            "item": "Return timeframe (days since delivery)",
+            "reason": (
+                "Eligibility depends on exact days since delivery (14, 30, 45, or 60 days). "
+                "Without it, the model outputs conditional branches and needs a follow-up turn (~2x cost)."
+            ),
+        })
+
+    if not has_condition:
+        cost_drivers.append({
+            "item": "Item condition / defect status",
+            "reason": (
+                "Fees and refund eligibility change by condition (sealed vs. opened vs. defective/damaged, "
+                "e.g., 10%-15% restocking fee, $25 pickup fee, or warranty-only). Leaving it out risks an extra clarification turn."
+            ),
+        })
+
+    if not missing_fields:
+        return {
+            "status": "COMPLETE",
+            "matched_products": matched_products or ["All 5 products"],
+            "history_products": history_products,
+            "asks_policy_info": asks_policy_info,
+            "has_timeframe": has_timeframe,
+            "has_condition": has_condition,
+            "missing_fields": [],
+            "cost_drivers": cost_drivers,
+            "warnings": [],
+            "adjusted_output_tokens": base_output_tokens,
+            "estimated_turns": 1,
+            "retry_multiplier": 1.0,
+        }
+
+    # Incomplete queries require longer clarifying/multi-policy responses and extra follow-up turns.
+    if len(missing_fields) == 1:
+        adjusted_output = int(round(base_output_tokens * 1.67))
+        estimated_turns = 2
+    else:
+        adjusted_output = int(round(base_output_tokens * 2.0))
+        estimated_turns = 2
+
+    return {
+        "status": "INCOMPLETE",
+        "matched_products": matched_products,
+        "history_products": history_products,
+        "asks_policy_info": asks_policy_info,
+        "has_timeframe": has_timeframe,
+        "has_condition": has_condition,
+        "missing_fields": missing_fields,
+        "cost_drivers": cost_drivers,
+        "warnings": warnings,
+        "adjusted_output_tokens": adjusted_output,
+        "estimated_turns": estimated_turns,
+        "retry_multiplier": float(estimated_turns),
+    }
+
+
+def build_reframed_guidance(
+    verifier: PromptCostVerifier,
+    model_input: str,
+    segments: Dict[str, Any],
+    query: str,
+    base_output_tokens: int,
+    volume: int,
+    current_report: CostReport,
+    assessment: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Computes a context-aware reframed query and exact cost comparison for the current context."""
+    matched = [p for p in assessment["matched_products"] if p != "All 5 products"]
+    from_history = False
+    if matched:
+        target_product = matched[0]
+    elif assessment["history_products"]:
+        target_product = assessment["history_products"][0]
+        from_history = True
+    else:
+        target_product = PRODUCT_CATALOG[0]["name"]
+
+    product_entry = next((p for p in PRODUCT_CATALOG if p["name"] == target_product), PRODUCT_CATALOG[0])
+    single_kb = f"Product Return Policy Knowledge Base:\n1. {product_entry['name']}: {product_entry['policy']}"
+
+    needs_reframe = assessment["status"] == "INCOMPLETE" or not assessment["has_condition"]
+    if needs_reframe:
+        if assessment["asks_policy_info"]:
+            reframed_query = (
+                f"What is the return window, condition requirement, and fee for an opened {target_product}?"
+            )
+        else:
+            reframed_query = (
+                f"I opened the {target_product} 10 days after delivery with no damage—"
+                f"can I return it, and what fee applies?"
+            )
+    else:
+        reframed_query = query
+
+    reframed_report = (
+        verifier.calculate_cost(
+            segments=segments,
+            query=reframed_query,
+            model=model_input,
+            expected_output_tokens=base_output_tokens,
+            monthly_requests=volume,
+        )
+        if needs_reframe
+        else current_report
+    )
+
+    scoped_report = verifier.calculate_cost(
+        segments={**segments, "retrieved": single_kb},
+        query=reframed_query,
+        model=model_input,
+        expected_output_tokens=base_output_tokens,
+        monthly_requests=volume,
+    )
+
+    return {
+        "needs_reframe": needs_reframe,
+        "target_product": target_product,
+        "from_history": from_history,
+        "reframed_query": reframed_query,
+        "reframed_report": reframed_report,
+        "scoped_report": scoped_report,
+    }
+
+
+def format_reframing_guidance(
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+) -> str:
+    """Formats missing cost drivers and context-specific question reframing recommendations."""
+    lines: List[str] = []
+    lines.append("\nMissing Details Increasing Cost:")
+    if assessment["cost_drivers"]:
+        for driver in assessment["cost_drivers"]:
+            lines.append(f"  - Missing {driver['item']}: {driver['reason']}")
+    else:
+        lines.append("  - None: product name, timeframe, and condition are all specified (1-turn resolution).")
+
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    reframed_report = guidance["reframed_report"]
+    scoped_report = guidance["scoped_report"]
+
+    has_missing_for_retry = assessment["status"] == "INCOMPLETE"
+    lines.append("\nHow to Reframe Your Question to Reduce Cost:")
+    if has_missing_for_retry:
+        source_note = " (from your chat history)" if guidance["from_history"] else ""
+        lines.append(f"  Target Product{source_note}: {guidance['target_product']}")
+        lines.append(f"  Suggested Question : \"{guidance['reframed_query']}\"")
+
+        reframed_saved = current_resolved - reframed_report.total_cost_per_request
+        reframed_pct = (reframed_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
+        lines.extend([
+            f"  1) Reframe (avoids {assessment['estimated_turns']}-turn retry & extra output tokens):",
+            f"     Current resolved : ${current_resolved:.6f}/query "
+            f"({report.total_prompt_tokens} in + {report.expected_output_tokens} out x {assessment['estimated_turns']} turns)",
+            f"     Reframed (1 turn): ${reframed_report.total_cost_per_request:.6f}/query "
+            f"({reframed_report.total_prompt_tokens} in + {reframed_report.expected_output_tokens} out) -> "
+            f"saves ${reframed_saved:.6f}/query (-{reframed_pct:.1f}%, ${reframed_saved * volume:,.2f}/mo at {volume:,} calls)",
+        ])
+    elif not assessment["has_condition"]:
+        lines.append(
+            "  Your question identifies the product, and adding item condition upfront prevents follow-up turns on fees:"
+        )
+        lines.append(f"  Suggested Question : \"{guidance['reframed_query']}\"")
+    else:
+        lines.append("  Your question already includes product, timeframe, and condition (no multi-turn retry overhead).")
+
+    ret_before = report.tokens_by_segment.get("retrieved", 0)
+    ret_after = scoped_report.tokens_by_segment.get("retrieved", 0)
+    scoped_saved = current_resolved - scoped_report.total_cost_per_request
+    scoped_pct = (scoped_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
+    step_label = "2)" if has_missing_for_retry else "1)"
+    lines.extend([
+        f"  {step_label} With single-product KB retrieval for {guidance['target_product']} "
+        f"(drops retrieved context from {ret_before} -> {ret_after} tok):",
+        f"     Scoped cost      : ${scoped_report.total_cost_per_request:.6f}/query "
+        f"({scoped_report.total_prompt_tokens} in + {scoped_report.expected_output_tokens} out) -> "
+        f"saves ${scoped_saved:.6f}/query (-{scoped_pct:.1f}%, ${scoped_saved * volume:,.2f}/mo at {volume:,} calls)",
+    ])
+
+    lines.extend([
+        "",
+        "Query Completeness & Accuracy Assessment:",
+        f"  Status                 : {assessment['status']}",
+        f"  Matched Product(s)     : {', '.join(assessment['matched_products']) if assessment['matched_products'] else 'None (ambiguous)'}",
+        f"  Return Timeframe Given : {'Yes' if assessment['has_timeframe'] else 'No'}",
+        f"  Condition Stated       : {'Yes' if assessment['has_condition'] else 'No'}",
+        f"  Expected Output Tokens : {report.expected_output_tokens} tok (baseline: {guidance['reframed_report'].expected_output_tokens} tok)",
+    ])
+    if assessment["warnings"]:
+        retry_overhead = current_resolved - report.total_cost_per_request
+        lines.append(
+            f"  Retry / Multi-Turn Est.: ~{assessment['estimated_turns']} turns needed "
+            f"(${current_resolved:.6f} total/resolved query; +${retry_overhead * volume:,.2f}/mo at {volume:,} calls)"
+        )
+    else:
+        lines.append("  Accuracy Risk          : Low (query specifies product and timeframe for exact KB lookup)")
+
+    return "\n".join(lines)
 
 
 def parse_history_input(raw: str) -> List[Dict[str, str]]:
@@ -207,7 +461,9 @@ def view_detailed_run(session_history: List[Dict[str, Any]]) -> None:
             print("\n" + "=" * 65)
             print(f"      DETAILED REPORT FOR RUN #{item['run']} ({item['model']})")
             print("=" * 65)
-            print(item["report"].summary())
+            print(item["report"].summary(include_simulations=False))
+            if item.get("guidance_text"):
+                print(item["guidance_text"])
             print(f"\nUser Query: {item['query']}")
             print("=" * 65 + "\n")
         else:
@@ -229,13 +485,13 @@ def main():
 
     while True:
         print("\n" + "-" * 70)
-        print("OPTIONS: [Enter] Custom Prompt | [1-3] Load Prebuilt Example | [h] View History | [q] Quit")
+        print("OPTIONS: [2] Load Prebuilt Example | [h] View History | [q] Quit")
         for key, eg in PRELOADED_EXAMPLES.items():
             print(f"  [{key}] {eg['name']} - {eg['description']}")
         print("-" * 70)
 
         try:
-            choice = input("Select an option (default: Custom Prompt): ").strip().lower()
+            choice = input("Select an option (default: 2): ").strip().lower() or "2"
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break
@@ -251,134 +507,65 @@ def main():
             continue
 
         preloaded = PRELOADED_EXAMPLES.get(choice)
-        if preloaded:
-            print(f"\n[Loaded Example: {preloaded['name']}]")
-            default_model = preloaded["model"]
-            default_system = preloaded["system"]
-            default_instructions = preloaded["instructions"]
-            default_examples = preloaded["examples"]
-            default_retrieved = preloaded["retrieved"]
-            default_history = preloaded["history"]
-            default_query = preloaded["query"]
-            default_output_tokens = preloaded["expected_output_tokens"]
-            default_volume = preloaded["monthly_requests"]
-        else:
-            default_model = "gpt-4o-mini"
-            default_system = ""
-            default_instructions = ""
-            default_examples = ""
-            default_retrieved = ""
-            default_history = []
-            default_query = ""
-            default_output_tokens = 150
-            default_volume = 50000
+        if not preloaded:
+            print("Invalid option. Please select [2], [h], or [q].")
+            continue
+
+        print(f"\n[Loaded Example: {preloaded['name']}]")
+        model_input = preloaded["model"]
+        system = preloaded["system"]
+        instructions = preloaded["instructions"]
+        examples = preloaded["examples"]
+        retrieved = preloaded["retrieved"]
+        history_data = preloaded["history"]
+        base_output_tokens = preloaded["expected_output_tokens"]
+        volume = preloaded["monthly_requests"]
+
+        print("\nLoaded 5-Product Return Policy Knowledge Base:")
+        for idx, prod in enumerate(PRODUCT_CATALOG, 1):
+            print(f"  {idx}. {prod['name']}")
 
         try:
-            # Model selection
-            model_prompt = f"Select model (default: {default_model}): "
-            model_input = input(model_prompt).strip() or default_model
-            if model_input not in PRICING_CATALOG:
-                print(f"Notice: '{model_input}' not in standard catalog. Using standard baseline pricing.")
-
-            print("\n--- Enter Prompt Segments (press Enter to keep default / skip) ---")
-
-            # 1. System Prompt
-            if default_system:
-                print(f"1. System Prompt / Persona [default: {default_system[:50]}...]:")
-                system_in = input("   System: ").strip()
-                system = system_in if system_in else default_system
-            else:
-                system = input("1. System Prompt / Persona: ").strip()
-
-            # 2. Instructions
-            if default_instructions:
-                print(f"2. Instructions / Rules [default: {default_instructions[:50]}...]:")
-                inst_in = input("   Instructions: ").strip()
-                instructions = inst_in if inst_in else default_instructions
-            else:
-                instructions = input("2. Instructions / Rules: ").strip()
-
-            # 3. Few-shot Examples
-            print("3. Few-shot Examples / Demonstrations:")
-            if default_examples:
-                print(f"   [default: {default_examples[:50].replace(chr(10), ' ')}...]")
-            print("   (Enter text, type '+' for multi-line entry, or press Enter to accept default/skip)")
-            ex_in = input("   Examples: ").strip()
-            if ex_in == "+":
-                examples = prompt_multiline("few-shot examples")
-            elif ex_in:
-                examples = ex_in.replace("\\n", "\n")
-            else:
-                examples = default_examples
-
-            # 4. Retrieved Context / Docs
-            print("4. Retrieved RAG Context / Documents:")
-            if default_retrieved:
-                print(f"   [default: {default_retrieved[:50]}...]")
-            print("   (Enter text, type '+' for multi-line entry, or press Enter to accept default/skip)")
-            ret_in = input("   Retrieved Context: ").strip()
-            if ret_in == "+":
-                retrieved = prompt_multiline("retrieved context docs")
-            elif ret_in:
-                retrieved = ret_in.replace("\\n", "\n")
-            else:
-                retrieved = default_retrieved
-
-            # 5. Chat History
-            print("5. Prior Chat History:")
-            if default_history:
-                hist_preview = str(default_history)[:50]
-                print(f"   [default: {hist_preview}...]")
-            print("   (Enter: JSON array, 'User: ... | Assistant: ...', '+' for turns, or press Enter to accept default/skip)")
-            hist_in = input("   Chat History: ").strip()
-            if hist_in == "+":
-                history_data = prompt_interactive_history()
-            elif hist_in:
-                history_data = parse_history_input(hist_in)
-            else:
-                history_data = default_history
-
-            # 6. User Query
-            if default_query:
-                query_prompt = f"6. User Query / Question [default: {default_query}]: "
-                query_in = input(query_prompt).strip()
-                query = query_in if query_in else default_query
-            else:
-                query = input("6. User Query / Question (required): ").strip()
-
-            if not query:
-                print("Error: User query is required to calculate prompt cost.")
-                continue
-
-            # Output tokens & volume
-            out_prompt = f"\nExpected output tokens (default: {default_output_tokens}): "
-            out_in = input(out_prompt).strip()
-            output_tokens = int(out_in) if out_in.isdigit() else default_output_tokens
-
-            vol_prompt = f"Expected monthly calls (default: {default_volume:,}): "
-            vol_in = input(vol_prompt).strip()
-            volume = int(vol_in) if vol_in.isdigit() else default_volume
-
+            print(f"\nDefault customer question: {preloaded['query']}")
+            query_in = input("What is the customer question? (press Enter for default): ").strip()
+            query = query_in if query_in else preloaded["query"]
         except (EOFError, KeyboardInterrupt):
             print("\nAborted prompt input.")
             continue
 
+        assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
+        output_tokens = assessment["adjusted_output_tokens"]
+        segments = {
+            "system": system,
+            "instructions": instructions,
+            "examples": examples,
+            "retrieved": retrieved,
+            "history": history_data,
+        }
+
         print("\nCalculating token attribution and costs...")
         report = verifier.calculate_cost(
-            segments={
-                "system": system,
-                "instructions": instructions,
-                "examples": examples,
-                "retrieved": retrieved,
-                "history": history_data,
-            },
+            segments=segments,
             query=query,
             model=model_input,
             expected_output_tokens=output_tokens,
             monthly_requests=volume,
         )
 
-        print("\n" + report.summary())
+        guidance = build_reframed_guidance(
+            verifier=verifier,
+            model_input=model_input,
+            segments=segments,
+            query=query,
+            base_output_tokens=base_output_tokens,
+            volume=volume,
+            current_report=report,
+            assessment=assessment,
+        )
+        guidance_text = format_reframing_guidance(report, assessment, guidance, volume)
+
+        print("\n" + report.summary(include_simulations=False))
+        print(guidance_text)
 
         # Save to session history
         run_record = {
@@ -392,6 +579,7 @@ def main():
             "query": (query[:40] + "...") if len(query) > 40 else query,
             "segments_tokens": {k: v for k, v in report.tokens_by_segment.items() if v > 0},
             "report": report,
+            "guidance_text": guidance_text,
         }
         session_history.append(run_record)
 

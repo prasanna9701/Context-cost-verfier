@@ -1,10 +1,5 @@
-"""
-Prompt Cost Tester Demo:
-Demonstrates how an external project imports and uses `context-cost-verifier` (ccv)
-as an extension/library to calculate exact prompt token counts, dollar costs, and context savings.
-"""
-
 import json
+from pathlib import Path
 from ccv import PromptCostVerifier, calculate_prompt_cost, ModelPricing
 
 
@@ -150,8 +145,78 @@ def test_standard_messages_list():
     print(report.summary())
 
 
+def test_syncare_developer_prompt_cost():
+    """Calculates context cost when a developer prompts an AI to modify the SynCare project."""
+    print("\n" + "=" * 70)
+    print("TEST 5: SynCare Developer Project-Change Prompt Cost")
+    print("=" * 70)
+
+    tester_dir = Path(__file__).resolve().parent
+    repo_root = tester_dir.parent
+    dart_file = tester_dir / "syncare_integration_example.dart"
+    server_file = repo_root / "ccv" / "server.py"
+
+    retrieved_docs = []
+    if dart_file.exists():
+        retrieved_docs.append({
+            "title": "prompt_cost_tester/syncare_integration_example.dart",
+            "text": dart_file.read_text(encoding="utf-8"),
+        })
+    if server_file.exists():
+        retrieved_docs.append({
+            "title": "ccv/server.py",
+            "text": server_file.read_text(encoding="utf-8"),
+        })
+
+    segments = {
+        "system": "You are an expert Flutter and Python developer assistant working on the SynCare (ccv-syncare) repository.",
+        "instructions": (
+            "Review the SynCare Flutter client and CCV HTTP API server files below. "
+            "Propose exact, backward-compatible code edits with minimal diff."
+        ),
+        "examples": (
+            "Developer: Add a timeout of 5 seconds to ContextCostClient.verifyPromptCost.\n"
+            "AI: Chain `.timeout(const Duration(seconds: 5))` onto `http.post(...)` and handle TimeoutException."
+        ),
+        "retrieved": retrieved_docs,
+        "history": [
+            {"role": "user", "content": "We added syncare_integration_example.dart to connect our Flutter app to /v1/verify-cost."},
+            {"role": "assistant", "content": "Got it. ContextCostClient currently sends system, retrieved, and query to /v1/verify-cost and parses tokens_by_segment and savings_insights."}
+        ],
+    }
+    query = (
+        "Update ContextCostClient in syncare_integration_example.dart so verifyPromptCost also accepts optional "
+        "instructions and history segments, sends them to /v1/verify-cost, and parses reduction_simulations into PromptCostReport."
+    )
+
+    verifier = PromptCostVerifier()
+    report = verifier.calculate_cost(
+        segments=segments,
+        query=query,
+        model="gpt-4o-mini",
+        expected_output_tokens=350,
+        monthly_requests=50_000,
+    )
+    print(report.summary())
+
+    print("\nCross-Model Cost for the Same SynCare Developer Prompt:")
+    print(f"{'Model':<20} {'Prompt Tokens':>14} {'Cost / Call':>14} {'50k Calls / Mo':>18}")
+    print("-" * 70)
+    for r in verifier.compare_models(
+        segments=segments,
+        query=query,
+        models=["qwen2.5-7b", "gpt-4o-mini", "gpt-4o", "claude-3-5-sonnet", "deepseek-chat"],
+        expected_output_tokens=350,
+        monthly_requests=50_000,
+    ):
+        print(f"{r.model:<20} {r.total_prompt_tokens:>14} ${r.total_cost_per_request:>13.6f} ${r.monthly_projections['50k']:>16.2f}")
+
+    return report
+
+
 if __name__ == "__main__":
     test_basic_prompt_cost()
     test_model_cost_comparison()
     test_context_savings_simulation()
     test_standard_messages_list()
+    test_syncare_developer_prompt_cost()

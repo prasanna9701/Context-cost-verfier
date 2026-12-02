@@ -1,5 +1,3 @@
-"""Prompt Cost Verifier Extension API: exact token attribution, pricing models, and context cost calculation."""
-
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Union
 import json
@@ -70,7 +68,7 @@ class CostReport:
             "reduction_simulations": self.reduction_simulations,
         }
 
-    def summary(self) -> str:
+    def summary(self, include_simulations: bool = True) -> str:
         lines = [
             f"=== Context Cost Report: {self.model} ===",
             f"Total Prompt Tokens : {self.total_prompt_tokens:,}",
@@ -88,7 +86,7 @@ class CostReport:
                 cost = self.cost_by_segment.get(seg, 0.0)
                 lines.append(f"  {seg:<15} {count:>8} {pct:>9.1f}% ${cost:>13.6f}")
 
-        if self.reduction_simulations:
+        if include_simulations and self.reduction_simulations:
             lines.extend([
                 "",
                 "Cost Reduction Scenarios (Potential Savings):",

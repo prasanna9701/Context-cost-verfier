@@ -1,6 +1,3 @@
-"""Context variants: segment subsets, truncation, LLMLingua-2 compression and gold-doc reordering."""
-
-import copy
 import json
 import time
 from pathlib import Path

@@ -1,5 +1,4 @@
 __pycache__/
-<<<<<<< HEAD
 *.egg-info/
 .venv/
 .pytest_cache/
@@ -8,14 +7,3 @@ build/
 vllm.log
 analysis/
 results/smoke*.jsonl
-=======
-*.py[cod]
-*$py.class
-.pytest_cache/
-.venv/
-venv/
-env/
-*.log
-results/*
-!results/.gitkeep
->>>>>>> 59030101c30ce38e5a51fab372135217007b78c7

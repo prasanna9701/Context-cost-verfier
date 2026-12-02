@@ -1,7 +1,3 @@
-// Example: How to integrate Context Cost Verifier in Flutter (SynCare / ai_assistant_page.dart)
-//
-// Add 'http: ^1.2.0' to your SynCare pubspec.yaml if not already present.
-
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
@@ -45,7 +41,6 @@ class ContextCostClient {
 
   ContextCostClient({this.serverUrl = 'http://localhost:8000'});
 
-  /// Calculates the cost, latency, and token attribution of a prompt before sending to LLM.
   Future<PromptCostReport> verifyPromptCost({
     required String systemPrompt,
     required String patientContext,
