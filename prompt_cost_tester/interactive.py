@@ -6,10 +6,26 @@ retrieved context, chat history, and user queries. Also includes built-in
 example templates and interactive session history tracking.
 """
 
+from datetime import datetime
 import json
+import os
+from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Union
+import tempfile
+import textwrap
+from typing import Any, Dict, List, Optional, Tuple
 from ccv import PromptCostVerifier, PRICING_CATALOG, CostReport
+
+if "MPLCONFIGDIR" not in os.environ:
+    _mpl_default = Path.home() / ".matplotlib"
+    if not (_mpl_default.exists() and os.access(_mpl_default, os.W_OK)):
+        os.environ["MPLCONFIGDIR"] = str(Path(tempfile.gettempdir()) / "ccv_matplotlib")
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.patches import FancyBboxPatch
 
 PRODUCT_CATALOG = [
     {
@@ -44,7 +60,7 @@ _KB_TEXT = "Product Return Policy Knowledge Base:\n" + "\n".join(
 )
 
 PRELOADED_EXAMPLES = {
-    "2": {
+    "1": {
         "name": "Customer Support RAG Assistant",
         "description": "Customer support prompt with 5 products, their return policies, QA examples, and prior customer dialogue.",
         "model": "qwen2.5-7b",
@@ -269,82 +285,649 @@ def build_reframed_guidance(
     }
 
 
-def format_reframing_guidance(
+def _collect_projection_rows(report: CostReport, volume: int, retry_multiplier: float) -> List[Tuple[str, int, float, float]]:
+    """Builds sorted (label, count, single_call_monthly, resolved_monthly) projection rows."""
+    tiers: Dict[int, str] = {
+        10_000: "10,000 / mo",
+        50_000: "50,000 / mo",
+        100_000: "100,000 / mo",
+        1_000_000: "1,000,000 / mo",
+    }
+    if volume in tiers:
+        tiers[volume] = f"{volume:,} / mo (Target)"
+    else:
+        tiers[volume] = f"{volume:,} / mo (Target)"
+
+    rows: List[Tuple[str, int, float, float]] = []
+    for count in sorted(tiers):
+        single = report.total_cost_per_request * count
+        resolved = single * retry_multiplier
+        rows.append((tiers[count], count, single, resolved))
+    return rows
+
+
+def _collect_scenario_rows(
     report: CostReport,
     assessment: Dict[str, Any],
     guidance: Dict[str, Any],
     volume: int,
-) -> str:
-    """Formats missing cost drivers and context-specific question reframing recommendations."""
-    lines: List[str] = []
-    lines.append("\nMissing Details Increasing Cost:")
-    if assessment["cost_drivers"]:
-        for driver in assessment["cost_drivers"]:
-            lines.append(f"  - Missing {driver['item']}: {driver['reason']}")
-    else:
-        lines.append("  - None: product name, timeframe, and condition are all specified (1-turn resolution).")
-
+) -> List[Dict[str, Any]]:
+    """Builds comparison rows for Current vs. Reframed vs. Scoped KB scenarios."""
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
     reframed_report = guidance["reframed_report"]
     scoped_report = guidance["scoped_report"]
 
-    has_missing_for_retry = assessment["status"] == "INCOMPLETE"
-    lines.append("\nHow to Reframe Your Question to Reduce Cost:")
-    if has_missing_for_retry:
-        source_note = " (from your chat history)" if guidance["from_history"] else ""
-        lines.append(f"  Target Product{source_note}: {guidance['target_product']}")
-        lines.append(f"  Suggested Question : \"{guidance['reframed_query']}\"")
+    rows: List[Dict[str, Any]] = [
+        {
+            "label": "Current Query",
+            "in_tok": report.total_prompt_tokens,
+            "out_tok": report.expected_output_tokens,
+            "turns": assessment["estimated_turns"],
+            "resolved_cost": current_resolved,
+            "monthly_cost": current_resolved * volume,
+            "saved_pct": 0.0,
+            "monthly_saved": 0.0,
+        }
+    ]
 
-        reframed_saved = current_resolved - reframed_report.total_cost_per_request
-        reframed_pct = (reframed_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
-        lines.extend([
-            f"  1) Reframe (avoids {assessment['estimated_turns']}-turn retry & extra output tokens):",
-            f"     Current resolved : ${current_resolved:.6f}/query "
-            f"({report.total_prompt_tokens} in + {report.expected_output_tokens} out x {assessment['estimated_turns']} turns)",
-            f"     Reframed (1 turn): ${reframed_report.total_cost_per_request:.6f}/query "
-            f"({reframed_report.total_prompt_tokens} in + {reframed_report.expected_output_tokens} out) -> "
-            f"saves ${reframed_saved:.6f}/query (-{reframed_pct:.1f}%, ${reframed_saved * volume:,.2f}/mo at {volume:,} calls)",
-        ])
-    elif not assessment["has_condition"]:
+    if assessment["status"] == "INCOMPLETE":
+        ref_cost = reframed_report.total_cost_per_request
+        ref_saved = current_resolved - ref_cost
+        ref_pct = (ref_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
+        rows.append({
+            "label": "Reframed Query (Full KB)",
+            "in_tok": reframed_report.total_prompt_tokens,
+            "out_tok": reframed_report.expected_output_tokens,
+            "turns": 1,
+            "resolved_cost": ref_cost,
+            "monthly_cost": ref_cost * volume,
+            "saved_pct": ref_pct,
+            "monthly_saved": ref_saved * volume,
+        })
+
+    sc_cost = scoped_report.total_cost_per_request
+    sc_saved = current_resolved - sc_cost
+    sc_pct = (sc_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
+    rows.append({
+        "label": "Reframed + Single-Product KB" if assessment["status"] == "INCOMPLETE" else "Current + Single-Product KB",
+        "in_tok": scoped_report.total_prompt_tokens,
+        "out_tok": scoped_report.expected_output_tokens,
+        "turns": 1,
+        "resolved_cost": sc_cost,
+        "monthly_cost": sc_cost * volume,
+        "saved_pct": sc_pct,
+        "monthly_saved": sc_saved * volume,
+    })
+    return rows
+
+
+def format_full_report(
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> str:
+    """Formats the complete prompt cost, completeness, and reframing analysis as a structured report."""
+    w = 88
+    sep_heavy = "=" * w
+    sep_light = "-" * w
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    baseline_out = guidance["reframed_report"].expected_output_tokens
+
+    lines: List[str] = [
+        "",
+        sep_heavy,
+        f"PROMPT COST VERIFICATION REPORT (Run #{run_number})".center(w),
+        sep_heavy,
+        f"Generated : {timestamp:<24} Model   : {report.model}",
+        f"Volume    : {volume:,} calls / month".ljust(36) + f"Status  : {assessment['status']} (~{assessment['estimated_turns']} turn(s))",
+        f"Query     : \"{query}\"",
+        sep_light,
+        "",
+        "1. EXECUTIVE SUMMARY",
+        sep_light,
+        f"  Total Prompt Tokens   : {report.total_prompt_tokens:,} tok",
+        f"  Expected Output       : {report.expected_output_tokens:,} tok (baseline: {baseline_out:,} tok)",
+        f"  Cost per Single Call  : ${report.total_cost_per_request:.6f} USD "
+        f"(Input: ${report.input_cost_per_request:.6f}, Output: ${report.output_cost_per_request:.6f})",
+    ]
+    if assessment["retry_multiplier"] > 1.0:
+        retry_overhead = current_resolved - report.total_cost_per_request
         lines.append(
-            "  Your question identifies the product, and adding item condition upfront prevents follow-up turns on fees:"
+            f"  Est. Resolved Cost    : ${current_resolved:.6f} USD / query "
+            f"(~{assessment['estimated_turns']} turns; +${retry_overhead * volume:,.2f}/mo overhead)"
         )
-        lines.append(f"  Suggested Question : \"{guidance['reframed_query']}\"")
     else:
-        lines.append("  Your question already includes product, timeframe, and condition (no multi-turn retry overhead).")
-
-    ret_before = report.tokens_by_segment.get("retrieved", 0)
-    ret_after = scoped_report.tokens_by_segment.get("retrieved", 0)
-    scoped_saved = current_resolved - scoped_report.total_cost_per_request
-    scoped_pct = (scoped_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
-    step_label = "2)" if has_missing_for_retry else "1)"
-    lines.extend([
-        f"  {step_label} With single-product KB retrieval for {guidance['target_product']} "
-        f"(drops retrieved context from {ret_before} -> {ret_after} tok):",
-        f"     Scoped cost      : ${scoped_report.total_cost_per_request:.6f}/query "
-        f"({scoped_report.total_prompt_tokens} in + {scoped_report.expected_output_tokens} out) -> "
-        f"saves ${scoped_saved:.6f}/query (-{scoped_pct:.1f}%, ${scoped_saved * volume:,.2f}/mo at {volume:,} calls)",
-    ])
+        lines.append(f"  Est. Resolved Cost    : ${current_resolved:.6f} USD / query (1 turn; no retry overhead)")
+    lines.append(f"  Est. Prefill Latency  : {report.estimated_prefill_ms:.1f} ms")
 
     lines.extend([
         "",
-        "Query Completeness & Accuracy Assessment:",
-        f"  Status                 : {assessment['status']}",
-        f"  Matched Product(s)     : {', '.join(assessment['matched_products']) if assessment['matched_products'] else 'None (ambiguous)'}",
-        f"  Return Timeframe Given : {'Yes' if assessment['has_timeframe'] else 'No'}",
-        f"  Condition Stated       : {'Yes' if assessment['has_condition'] else 'No'}",
-        f"  Expected Output Tokens : {report.expected_output_tokens} tok (baseline: {guidance['reframed_report'].expected_output_tokens} tok)",
+        "2. SEGMENT TOKEN & COST BREAKDOWN",
+        sep_light,
+        f"  {'Segment':<16} {'Tokens':>8} {'Share %':>10} {'Cost / Req':>15} {f'Monthly ({volume:,})':>18}",
+        "  " + "-" * 72,
     ])
-    if assessment["warnings"]:
-        retry_overhead = current_resolved - report.total_cost_per_request
-        lines.append(
-            f"  Retry / Multi-Turn Est.: ~{assessment['estimated_turns']} turns needed "
-            f"(${current_resolved:.6f} total/resolved query; +${retry_overhead * volume:,.2f}/mo at {volume:,} calls)"
-        )
-    else:
-        lines.append("  Accuracy Risk          : Low (query specifies product and timeframe for exact KB lookup)")
+    for seg, count in report.tokens_by_segment.items():
+        if count > 0:
+            pct = report.percentages_by_segment.get(seg, 0.0)
+            cost = report.cost_by_segment.get(seg, 0.0)
+            lines.append(f"  {seg:<16} {count:>8,} {pct:>9.1f}% ${cost:>14.6f} ${cost * volume:>17.2f}")
+    lines.extend([
+        "  " + "-" * 72,
+        f"  {'TOTAL (Input)':<16} {report.total_prompt_tokens:>8,} {'100.0%':>10} "
+        f"${report.input_cost_per_request:>14.6f} ${report.input_cost_per_request * volume:>17.2f}",
+        f"  {'Output (Est.)':<16} {report.expected_output_tokens:>8,} {'-':>10} "
+        f"${report.output_cost_per_request:>14.6f} ${report.output_cost_per_request * volume:>17.2f}",
+    ])
 
+    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
+    has_retry = assessment["retry_multiplier"] > 1.0
+    lines.extend([
+        "",
+        "3. MONTHLY VOLUME PROJECTIONS",
+        sep_light,
+    ])
+    if has_retry:
+        resolved_hdr = f"Resolved (~{assessment['estimated_turns']} turns)"
+        lines.append(f"  {'Monthly Volume':<24} {'Single-Call Cost':>20} {resolved_hdr:>24}")
+        lines.append("  " + "-" * 72)
+        for label, _, single, resolved in proj_rows:
+            lines.append(f"  {label:<24} ${single:>19,.2f} ${resolved:>23,.2f}")
+    else:
+        lines.append(f"  {'Monthly Volume':<24} {'Projected Cost':>20}")
+        lines.append("  " + "-" * 48)
+        for label, _, single, _ in proj_rows:
+            lines.append(f"  {label:<24} ${single:>19,.2f}")
+
+    matched_str = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
+    timeframe_str = (
+        "Present" if assessment["has_timeframe"]
+        else ("Not required (general policy)" if assessment["asks_policy_info"] else "MISSING")
+    )
+    condition_str = "Present" if assessment["has_condition"] else "MISSING"
+    lines.extend([
+        "",
+        "4. QUERY COMPLETENESS & MISSING COST DRIVERS",
+        sep_light,
+        f"  Product Name       : {matched_str}",
+        f"  Return Timeframe   : {timeframe_str}",
+        f"  Condition / Defect : {condition_str}",
+        "",
+        "  Details Increasing Cost:",
+    ])
+    if assessment["cost_drivers"]:
+        for driver in assessment["cost_drivers"]:
+            lines.append(f"    * Missing {driver['item']}: {driver['reason']}")
+    else:
+        lines.append("    * None: product name, timeframe, and condition are all specified.")
+
+    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+    ret_before = report.tokens_by_segment.get("retrieved", 0)
+    ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
+    source_note = " (from chat history)" if guidance["from_history"] else ""
+    lines.extend([
+        "",
+        "5. QUESTION REFRAMING & COST COMPARISON",
+        sep_light,
+        f"  Target Product{source_note}: {guidance['target_product']}",
+    ])
+    if guidance["needs_reframe"]:
+        lines.append(f"  Suggested Reframed Question : \"{guidance['reframed_query']}\"")
+    else:
+        lines.append("  Question Framing            : Already complete (no retry turns expected).")
+    lines.extend([
+        f"  Single-Product KB Effect    : Scopes retrieved context from {ret_before} -> {ret_after} tok",
+        "",
+        f"  {'Scenario':<29} {'In':>5} {'Out':>5} {'Turns':>5} {'Resolved/Q':>12} {f'Mo ({volume:,})':>12} {'Savings':>12}",
+        "  " + "-" * 86,
+    ])
+    for row in scenario_rows:
+        sav_str = f"-{row['saved_pct']:.1f}%" if row["saved_pct"] > 0 else "-"
+        lines.append(
+            f"  {row['label']:<29} {row['in_tok']:>5,} {row['out_tok']:>5,} {row['turns']:>5} "
+            f"${row['resolved_cost']:>11.6f} ${row['monthly_cost']:>11.2f} {sav_str:>12}"
+        )
+
+    lines.extend([
+        "",
+        "6. OPTIMIZATION INSIGHTS",
+        sep_light,
+    ])
+    for insight in report.savings_insights:
+        lines.append(f"  * {insight}")
+    best_row = scenario_rows[-1]
+    if best_row["monthly_saved"] > 0:
+        lines.append(
+            f"  * Applying the top optimization saves ${best_row['monthly_saved']:,.2f}/mo "
+            f"(-{best_row['saved_pct']:.1f}%) at {volume:,} calls/month."
+        )
+    lines.append(sep_heavy)
     return "\n".join(lines)
+
+
+def format_markdown_report(
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> str:
+    """Formats the same verification report as clean Markdown for file export."""
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    baseline_out = guidance["reframed_report"].expected_output_tokens
+    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
+    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+
+    lines: List[str] = [
+        f"# Prompt Cost Verification Report (Run #{run_number})",
+        "",
+        f"- **Generated:** {timestamp}",
+        f"- **Model:** `{report.model}`",
+        f"- **Monthly Volume:** {volume:,} calls",
+        f"- **Query Status:** `{assessment['status']}` (~{assessment['estimated_turns']} turn(s))",
+        f"- **Query:** {query}",
+        "",
+        "## 1. Executive Summary",
+        "",
+        f"- **Total Prompt Tokens:** {report.total_prompt_tokens:,}",
+        f"- **Expected Output Tokens:** {report.expected_output_tokens:,} (baseline: {baseline_out:,})",
+        f"- **Cost per Single Call:** ${report.total_cost_per_request:.6f} USD (Input: ${report.input_cost_per_request:.6f}, Output: ${report.output_cost_per_request:.6f})",
+        f"- **Estimated Resolved Cost / Query:** ${current_resolved:.6f} USD",
+        f"- **Estimated Prefill Latency:** {report.estimated_prefill_ms:.1f} ms",
+        "",
+        "## 2. Segment Token & Cost Breakdown",
+        "",
+        f"| Segment | Tokens | Share % | Cost / Req | Monthly ({volume:,} calls) |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for seg, count in report.tokens_by_segment.items():
+        if count > 0:
+            pct = report.percentages_by_segment.get(seg, 0.0)
+            cost = report.cost_by_segment.get(seg, 0.0)
+            lines.append(f"| `{seg}` | {count:,} | {pct:.1f}% | ${cost:.6f} | ${cost * volume:.2f} |")
+    lines.append(
+        f"| **TOTAL (Input)** | **{report.total_prompt_tokens:,}** | **100.0%** | "
+        f"**${report.input_cost_per_request:.6f}** | **${report.input_cost_per_request * volume:.2f}** |"
+    )
+    lines.append(
+        f"| Output (Est.) | {report.expected_output_tokens:,} | - | "
+        f"${report.output_cost_per_request:.6f} | ${report.output_cost_per_request * volume:.2f} |"
+    )
+
+    lines.extend([
+        "",
+        "## 3. Monthly Volume Projections",
+        "",
+        "| Monthly Volume | Single-Call Cost | Resolved Cost |" if assessment["retry_multiplier"] > 1.0 else "| Monthly Volume | Projected Cost |",
+        "|---|---:|---:|" if assessment["retry_multiplier"] > 1.0 else "|---|---:|",
+    ])
+    for label, _, single, resolved in proj_rows:
+        if assessment["retry_multiplier"] > 1.0:
+            lines.append(f"| {label} | ${single:,.2f} | ${resolved:,.2f} |")
+        else:
+            lines.append(f"| {label} | ${single:,.2f} |")
+
+    lines.extend([
+        "",
+        "## 4. Query Completeness & Missing Cost Drivers",
+        "",
+    ])
+    if assessment["cost_drivers"]:
+        for driver in assessment["cost_drivers"]:
+            lines.append(f"- **Missing {driver['item']}:** {driver['reason']}")
+    else:
+        lines.append("- None: product name, timeframe, and condition are all specified.")
+
+    lines.extend([
+        "",
+        "## 5. Question Reframing & Cost Comparison",
+        "",
+        f"- **Target Product:** {guidance['target_product']}" + (" *(from chat history)*" if guidance["from_history"] else ""),
+        f"- **Suggested Question:** `{guidance['reframed_query']}`",
+        "",
+        f"| Scenario | Input Tok | Output Tok | Turns | Resolved / Query | Monthly ({volume:,}) | Savings |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in scenario_rows:
+        sav = f"-{row['saved_pct']:.1f}% (${row['monthly_saved']:,.2f}/mo)" if row["saved_pct"] > 0 else "-"
+        lines.append(
+            f"| {row['label']} | {row['in_tok']:,} | {row['out_tok']:,} | {row['turns']} | "
+            f"${row['resolved_cost']:.6f} | ${row['monthly_cost']:.2f} | {sav} |"
+        )
+
+    lines.extend(["", "## 6. Optimization Insights", ""])
+    for insight in report.savings_insights:
+        lines.append(f"- {insight}")
+    best_row = scenario_rows[-1]
+    if best_row["monthly_saved"] > 0:
+        lines.append(
+            f"- Applying the top optimization saves **${best_row['monthly_saved']:,.2f}/mo (-{best_row['saved_pct']:.1f}%)** at {volume:,} calls/month."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC", bold_last: bool = False, font_size: float = 8.0) -> None:
+    """Applies consistent typography, padding, and subtle borders to a matplotlib table."""
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(font_size)
+    cells = tbl.get_celld()
+    max_row = max(r for r, _ in cells)
+    for (r, c), cell in cells.items():
+        cell.set_linewidth(0.5)
+        cell.set_edgecolor("#CBD5E1")
+        cell.PAD = 0.08
+        if r == 0:
+            cell.set_facecolor(header_bg)
+            cell.get_text().set_color("#FFFFFF")
+            cell.get_text().set_fontweight("bold")
+        else:
+            is_total = bold_last and r >= max_row - 1
+            cell.set_facecolor("#EFF6FF" if is_total else (zebra_bg if r % 2 == 0 else "#FFFFFF"))
+            cell.get_text().set_color("#0F172A")
+            if is_total:
+                cell.get_text().set_fontweight("bold")
+
+
+def generate_pdf_report(
+    out_path: Path,
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> Path:
+    """Generates a detailed 2-page PDF cost verification & reframing report."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    baseline_out = guidance["reframed_report"].expected_output_tokens
+    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
+    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+
+    with PdfPages(out_path) as pdf:
+        # ---- PAGE 1: Executive Summary, Segment Breakdown & Monthly Projections ----
+        fig = plt.figure(figsize=(8.5, 11.0))
+        fig.patch.set_facecolor("#FFFFFF")
+
+        # Header banner
+        fig.add_artist(FancyBboxPatch((0.05, 0.905), 0.90, 0.062, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                      facecolor="#0F172A", edgecolor="none", transform=fig.transFigure))
+        fig.text(0.068, 0.943, "PROMPT COST VERIFICATION REPORT", color="#FFFFFF", fontsize=14, fontweight="bold")
+        fig.text(
+            0.068, 0.917,
+            f"Run #{run_number}   |   Generated: {timestamp}   |   Model: {report.model}   |   Target Volume: {volume:,} calls/mo",
+            color="#CBD5E1", fontsize=8.5,
+        )
+
+        # User query card + status badge
+        fig.add_artist(FancyBboxPatch((0.05, 0.818), 0.90, 0.072, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                      facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig.transFigure))
+        fig.text(0.065, 0.872, "USER QUERY", color="#475569", fontsize=8, fontweight="bold")
+        is_complete = assessment["status"] == "COMPLETE"
+        badge_bg = "#DCFCE7" if is_complete else "#FEF3C7"
+        badge_fg = "#166534" if is_complete else "#92400E"
+        fig.add_artist(FancyBboxPatch((0.735, 0.863), 0.20, 0.022, boxstyle="round,pad=0.002,rounding_size=0.006",
+                                      facecolor=badge_bg, edgecolor=badge_fg, linewidth=0.7, transform=fig.transFigure))
+        fig.text(0.835, 0.874, f"{assessment['status']} (~{assessment['estimated_turns']} turn(s))",
+                 color=badge_fg, fontsize=7.5, fontweight="bold", ha="center", va="center")
+        wrapped_query = textwrap.fill(f'"{query}"', width=96)
+        fig.text(0.065, 0.854, wrapped_query, color="#0F172A", fontsize=9, va="top")
+
+        # 1. Executive Summary KPI cards
+        fig.text(0.05, 0.793, "1. EXECUTIVE SUMMARY", color="#0F172A", fontsize=10.5, fontweight="bold")
+        kpis = [
+            ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
+            ("EXPECTED OUTPUT", f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
+            ("SINGLE-CALL COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
+            ("RESOLVED COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+        ]
+        card_w = 0.213
+        for idx, (label, val, sub) in enumerate(kpis):
+            x0 = 0.05 + idx * (card_w + 0.016)
+            fig.add_artist(FancyBboxPatch((x0, 0.708), card_w, 0.072, boxstyle="round,pad=0.003,rounding_size=0.008",
+                                          facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig.transFigure))
+            fig.text(x0 + 0.012, 0.765, label, color="#64748B", fontsize=7.5, fontweight="bold")
+            fig.text(x0 + 0.012, 0.736, val, color="#0F172A", fontsize=12.5, fontweight="bold")
+            fig.text(x0 + 0.012, 0.716, sub, color="#475569", fontsize=7.5)
+
+        # 2. Segment Token & Cost Breakdown
+        fig.text(0.05, 0.678, "2. SEGMENT TOKEN & COST BREAKDOWN", color="#0F172A", fontsize=10.5, fontweight="bold")
+        active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
+
+        ax_tbl = fig.add_axes([0.05, 0.355, 0.475, 0.305])
+        ax_tbl.axis("off")
+        seg_table_rows = [
+            [
+                seg,
+                f"{count:,}",
+                f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
+                f"${report.cost_by_segment.get(seg, 0.0):.6f}",
+                f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
+            ]
+            for seg, count in active_segs
+        ]
+        seg_table_rows.append([
+            "TOTAL (Input)",
+            f"{report.total_prompt_tokens:,}",
+            "100.0%",
+            f"${report.input_cost_per_request:.6f}",
+            f"${report.input_cost_per_request * volume:.2f}",
+        ])
+        seg_table_rows.append([
+            "Output (Est.)",
+            f"{report.expected_output_tokens:,}",
+            "-",
+            f"${report.output_cost_per_request:.6f}",
+            f"${report.output_cost_per_request * volume:.2f}",
+        ])
+        seg_tbl = ax_tbl.table(
+            cellText=seg_table_rows,
+            colLabels=["Segment", "Tokens", "Share %", "Cost / Req", f"Mo ({volume:,})"],
+            colWidths=[0.28, 0.14, 0.16, 0.22, 0.20],
+            loc="upper center",
+            cellLoc="right",
+        )
+        for r in range(len(seg_table_rows) + 1):
+            seg_tbl[(r, 0)].get_text().set_ha("left")
+        _style_pdf_table(seg_tbl, bold_last=True, font_size=7.8)
+        seg_tbl.scale(1.0, 1.35)
+
+        ax_bar = fig.add_axes([0.645, 0.38, 0.305, 0.27])
+        seg_names = [s for s, _ in reversed(active_segs)]
+        seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
+        seg_counts = [c for _, c in reversed(active_segs)]
+        colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
+        bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
+        ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.38)
+        ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=8, color="#334155")
+        ax_bar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+        ax_bar.spines["top"].set_visible(False)
+        ax_bar.spines["right"].set_visible(False)
+        ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
+        for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
+            ax_bar.text(bar.get_width() + 0.8, bar.get_y() + bar.get_height() / 2,
+                        f"{cnt} ({pct:.1f}%)", va="center", fontsize=7, color="#0F172A")
+
+        # 3. Monthly Volume Projections
+        fig.text(0.05, 0.312, "3. MONTHLY VOLUME PROJECTIONS", color="#0F172A", fontsize=10.5, fontweight="bold")
+        ax_proj = fig.add_axes([0.05, 0.075, 0.90, 0.22])
+        ax_proj.axis("off")
+        has_retry = assessment["retry_multiplier"] > 1.0
+        proj_headers = ["Monthly Volume", "Input Cost", "Output Cost", "Single-Call Total"]
+        if has_retry:
+            proj_headers.append(f"Resolved (~{assessment['estimated_turns']} turns)")
+        proj_cells = []
+        for label, count, single, resolved in proj_rows:
+            row = [
+                label,
+                f"${report.input_cost_per_request * count:,.2f}",
+                f"${report.output_cost_per_request * count:,.2f}",
+                f"${single:,.2f}",
+            ]
+            if has_retry:
+                row.append(f"${resolved:,.2f}")
+            proj_cells.append(row)
+        proj_tbl = ax_proj.table(
+            cellText=proj_cells,
+            colLabels=proj_headers,
+            loc="upper center",
+            cellLoc="right",
+        )
+        for r in range(len(proj_cells) + 1):
+            proj_tbl[(r, 0)].get_text().set_ha("left")
+        _style_pdf_table(proj_tbl, font_size=8.2)
+        proj_tbl.scale(1.0, 1.45)
+
+        fig.text(0.5, 0.025, "Page 1 of 2  •  Context Cost Verifier (ccv)", ha="center", color="#94A3B8", fontsize=8)
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # ---- PAGE 2: Missing Details, Reframing Comparison & Insights ----
+        fig2 = plt.figure(figsize=(8.5, 11.0))
+        fig2.patch.set_facecolor("#FFFFFF")
+
+        fig2.add_artist(FancyBboxPatch((0.05, 0.918), 0.90, 0.048, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                       facecolor="#0F172A", edgecolor="none", transform=fig2.transFigure))
+        fig2.text(0.068, 0.946, "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS",
+                  color="#FFFFFF", fontsize=12.5, fontweight="bold")
+        fig2.text(0.068, 0.925, f"Run #{run_number}  |  Model: {report.model}  |  Generated: {timestamp}",
+                  color="#CBD5E1", fontsize=8.5)
+
+        # 4. Query Completeness & Missing Cost Drivers
+        fig2.text(0.05, 0.892, "4. QUERY COMPLETENESS & MISSING COST DRIVERS", color="#0F172A", fontsize=10.5, fontweight="bold")
+        matched_val = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
+        tf_val = "Present" if assessment["has_timeframe"] else ("N/A (policy info)" if assessment["asks_policy_info"] else "MISSING")
+        cond_val = "Present" if assessment["has_condition"] else "MISSING"
+        checks = [
+            ("Product Name", matched_val, matched_val != "MISSING"),
+            ("Return Timeframe", tf_val, tf_val != "MISSING"),
+            ("Condition / Defect", cond_val, cond_val != "MISSING"),
+        ]
+        chk_w = 0.288
+        for idx, (lbl, val, ok) in enumerate(checks):
+            x0 = 0.05 + idx * (chk_w + 0.018)
+            bg = "#F0FDF4" if ok else "#FEF2F2"
+            bd = "#86EFAC" if ok else "#FCA5A5"
+            fg = "#166534" if ok else "#991B1B"
+            fig2.add_artist(FancyBboxPatch((x0, 0.832), chk_w, 0.048, boxstyle="round,pad=0.003,rounding_size=0.006",
+                                           facecolor=bg, edgecolor=bd, linewidth=0.8, transform=fig2.transFigure))
+            fig2.text(x0 + 0.012, 0.863, lbl, color="#475569", fontsize=7.5, fontweight="bold")
+            fig2.text(x0 + 0.012, 0.842, textwrap.shorten(val, width=32, placeholder="..."), color=fg, fontsize=8.5, fontweight="bold")
+
+        fig2.add_artist(FancyBboxPatch((0.05, 0.675), 0.90, 0.142, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                       facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig2.transFigure))
+        y_cursor = 0.802
+        if assessment["cost_drivers"]:
+            for driver in assessment["cost_drivers"]:
+                bullet = textwrap.fill(f"• Missing {driver['item']}: {driver['reason']}", width=102)
+                fig2.text(0.065, y_cursor, bullet, color="#0F172A", fontsize=8.2, va="top")
+                y_cursor -= 0.0175 * (bullet.count("\n") + 1) + 0.008
+        else:
+            fig2.text(0.065, y_cursor, "• None: product name, timeframe, and condition are all specified (1-turn resolution).",
+                      color="#166534", fontsize=8.5, va="top", fontweight="bold")
+
+        # 5. Question Reframing & Cost Comparison
+        fig2.text(0.05, 0.646, "5. QUESTION REFRAMING & COST COMPARISON", color="#0F172A", fontsize=10.5, fontweight="bold")
+        ret_before = report.tokens_by_segment.get("retrieved", 0)
+        ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
+        source_note = " (from chat history)" if guidance["from_history"] else ""
+
+        fig2.add_artist(FancyBboxPatch((0.05, 0.548), 0.90, 0.084, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                       facecolor="#EFF6FF", edgecolor="#3B82F6", linewidth=0.9, transform=fig2.transFigure))
+        fig2.text(
+            0.065, 0.617,
+            f"Target Product{source_note}: {guidance['target_product']}   |   "
+            f"Single-Product KB Scope: retrieved {ret_before} -> {ret_after} tok",
+            color="#1E40AF", fontsize=8.2, fontweight="bold",
+        )
+        reframe_label = "Suggested Reframed Question:" if guidance["needs_reframe"] else "Current Question (Already Complete):"
+        fig2.text(0.065, 0.596, reframe_label, color="#475569", fontsize=7.8, fontweight="bold")
+        fig2.text(0.065, 0.578, textwrap.fill(f'"{guidance["reframed_query"]}"', width=96),
+                  color="#0F172A", fontsize=8.5, va="top")
+
+        ax_comp = fig2.add_axes([0.05, 0.415, 0.90, 0.12])
+        ax_comp.axis("off")
+        comp_cells = [
+            [
+                r["label"],
+                f"{r['in_tok']:,}",
+                f"{r['out_tok']:,}",
+                str(r["turns"]),
+                f"${r['resolved_cost']:.6f}",
+                f"${r['monthly_cost']:.2f}",
+                f"-{r['saved_pct']:.1f}% (${r['monthly_saved']:,.2f})" if r["saved_pct"] > 0 else "-",
+            ]
+            for r in scenario_rows
+        ]
+        comp_tbl = ax_comp.table(
+            cellText=comp_cells,
+            colLabels=["Scenario", "In Tok", "Out Tok", "Turns", "Resolved / Q", f"Mo ({volume:,})", "Savings"],
+            colWidths=[0.27, 0.09, 0.09, 0.07, 0.14, 0.13, 0.21],
+            loc="upper center",
+            cellLoc="right",
+        )
+        for r in range(len(comp_cells) + 1):
+            comp_tbl[(r, 0)].get_text().set_ha("left")
+        _style_pdf_table(comp_tbl, font_size=7.8)
+        comp_tbl.scale(1.0, 1.45)
+
+        ax_cbar = fig2.add_axes([0.27, 0.255, 0.64, 0.135])
+        c_labels = [r["label"] for r in reversed(scenario_rows)]
+        c_costs = [r["monthly_cost"] for r in reversed(scenario_rows)]
+        c_saves = [r["saved_pct"] for r in reversed(scenario_rows)]
+        c_colors = []
+        for r in reversed(scenario_rows):
+            if r["saved_pct"] == 0:
+                c_colors.append("#DC2626" if not is_complete else "#64748B")
+            elif "Single-Product" in r["label"]:
+                c_colors.append("#16A34A")
+            else:
+                c_colors.append("#2563EB")
+        cbars = ax_cbar.barh(c_labels, c_costs, color=c_colors, height=0.55)
+        ax_cbar.set_xlim(0, max(c_costs or [1.0]) * 1.35)
+        ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=8, color="#334155")
+        ax_cbar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+        ax_cbar.spines["top"].set_visible(False)
+        ax_cbar.spines["right"].set_visible(False)
+        ax_cbar.grid(axis="x", linestyle="--", alpha=0.35)
+        for bar, cost, sav in zip(cbars, c_costs, c_saves):
+            lbl_txt = f"${cost:.2f}/mo" + (f" (-{sav:.1f}%)" if sav > 0 else "")
+            ax_cbar.text(bar.get_width() + max(c_costs or [1.0]) * 0.02, bar.get_y() + bar.get_height() / 2,
+                         lbl_txt, va="center", fontsize=7.5, fontweight="bold", color="#0F172A")
+
+        # 6. Optimization Insights & Context Summary
+        fig2.text(0.05, 0.190, "6. OPTIMIZATION INSIGHTS & CONTEXT SUMMARY", color="#0F172A", fontsize=10.5, fontweight="bold")
+        fig2.add_artist(FancyBboxPatch((0.05, 0.052), 0.90, 0.125, boxstyle="round,pad=0.004,rounding_size=0.008",
+                                       facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig2.transFigure))
+        insight_lines: List[str] = list(report.savings_insights)
+        best_row = scenario_rows[-1]
+        if best_row["monthly_saved"] > 0:
+            insight_lines.append(
+                f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
+                f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
+            )
+        insight_lines.append(
+            f"Evaluated KB Context: {len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG; "
+            f"active segments: {', '.join(s for s, _ in active_segs)}."
+        )
+        y_ins = 0.165
+        for ins in insight_lines[:4]:
+            wrapped_ins = textwrap.fill(f"• {ins}", width=104)
+            fig2.text(0.065, y_ins, wrapped_ins, color="#0F172A", fontsize=8.0, va="top")
+            y_ins -= 0.017 * (wrapped_ins.count("\n") + 1) + 0.006
+
+        fig2.text(0.5, 0.025, "Page 2 of 2  •  Context Cost Verifier (ccv)", ha="center", color="#94A3B8", fontsize=8)
+        pdf.savefig(fig2)
+        plt.close(fig2)
+
+    return out_path
 
 
 def parse_history_input(raw: str) -> List[Dict[str, str]]:
@@ -445,31 +1028,96 @@ def show_session_history(session_history: List[Dict[str, Any]]) -> None:
     print("=" * 85 + "\n")
 
 
-def view_detailed_run(session_history: List[Dict[str, Any]]) -> None:
-    """Allows user to inspect the full summary report of a previous run from session history."""
+def _select_history_run(session_history: List[Dict[str, Any]], prompt: str) -> Optional[Dict[str, Any]]:
+    """Prompts the user to pick a run from session_history (default: latest run)."""
     if not session_history:
-        print("\nNo runs available to inspect.\n")
-        return
+        print("\nNo runs available.\n")
+        return None
     show_session_history(session_history)
     try:
-        choice = input("Enter Run # to view detailed report (or press Enter to return): ").strip().lstrip("#")
+        default_num = str(len(session_history))
+        choice = input(f"{prompt} (default: #{default_num}, Enter to cancel if none): ").strip().lstrip("#")
         if not choice:
-            return
+            choice = default_num
         run_idx = int(choice) - 1
         if 0 <= run_idx < len(session_history):
-            item = session_history[run_idx]
-            print("\n" + "=" * 65)
-            print(f"      DETAILED REPORT FOR RUN #{item['run']} ({item['model']})")
-            print("=" * 65)
-            print(item["report"].summary(include_simulations=False))
-            if item.get("guidance_text"):
-                print(item["guidance_text"])
-            print(f"\nUser Query: {item['query']}")
-            print("=" * 65 + "\n")
-        else:
-            print(f"Run #{choice} not found.")
+            return session_history[run_idx]
+        print(f"Run #{choice} not found.")
     except (ValueError, EOFError, KeyboardInterrupt):
+        return None
+    return None
+
+
+def view_detailed_run(session_history: List[Dict[str, Any]]) -> None:
+    """Allows user to inspect the full summary report of a previous run from session history."""
+    item = _select_history_run(session_history, "Enter Run # to view full report")
+    if item:
+        print(item["full_report"])
+
+
+def download_pdf_report(
+    filename: str,
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> Path:
+    """Saves the PDF report directly into the user's Downloads folder (falling back locally if restricted)."""
+    downloads_dir = Path.home() / "Downloads"
+    try:
+        return generate_pdf_report(
+            out_path=downloads_dir / filename,
+            run_number=run_number,
+            query=query,
+            report=report,
+            assessment=assessment,
+            guidance=guidance,
+            volume=volume,
+            timestamp=timestamp,
+        )
+    except OSError:
+        fallback_dir = Path(__file__).resolve().parent / "reports"
+        saved = generate_pdf_report(
+            out_path=fallback_dir / filename,
+            run_number=run_number,
+            query=query,
+            report=report,
+            assessment=assessment,
+            guidance=guidance,
+            volume=volume,
+            timestamp=timestamp,
+        )
+        print(f"   (Note: '{downloads_dir}' is not writable here; saved to '{saved}' instead.)")
+        return saved
+
+
+def export_report(session_history: List[Dict[str, Any]]) -> None:
+    """Downloads the PDF (and optional Markdown) report for a run in session history."""
+    item = _select_history_run(session_history, "Enter Run # to download PDF & Markdown report")
+    if not item:
         return
+    saved_pdf = item.get("pdf_path")
+    if not saved_pdf or not Path(saved_pdf).exists():
+        saved_pdf = download_pdf_report(
+            filename=item["pdf_filename"],
+            run_number=item["run"],
+            query=item["full_query"],
+            report=item["report"],
+            assessment=item["assessment"],
+            guidance=item["guidance"],
+            volume=item["monthly_volume"],
+            timestamp=item["timestamp"],
+        )
+        item["pdf_path"] = saved_pdf
+    reports_dir = Path(__file__).resolve().parent / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    md_path = reports_dir / f"prompt_cost_report_run_{item['run']}.md"
+    md_path.write_text(item["markdown_report"], encoding="utf-8")
+    print(f"\n[PDF Report     : {saved_pdf}]")
+    print(f"[Markdown Report: {md_path}]\n")
 
 
 def main():
@@ -485,13 +1133,13 @@ def main():
 
     while True:
         print("\n" + "-" * 70)
-        print("OPTIONS: [2] Load Prebuilt Example | [h] View History | [q] Quit")
+        print("OPTIONS: [R] Run Example | [h] History | [d] Detail | [e] Export (.pdf/.md) | [q] Quit")
         for key, eg in PRELOADED_EXAMPLES.items():
             print(f"  [{key}] {eg['name']} - {eg['description']}")
         print("-" * 70)
 
         try:
-            choice = input("Select an option (default: 2): ").strip().lower() or "2"
+            choice = input("Select an option (default: 1): ").strip().lower() or "1"
         except (EOFError, KeyboardInterrupt):
             print("\nExiting.")
             break
@@ -505,10 +1153,15 @@ def main():
         elif choice in ("d", "detail"):
             view_detailed_run(session_history)
             continue
+        elif choice in ("e", "export"):
+            export_report(session_history)
+            continue
+        elif choice in ("r", "run"):
+            choice = "1"
 
         preloaded = PRELOADED_EXAMPLES.get(choice)
         if not preloaded:
-            print("Invalid option. Please select [2], [h], or [q].")
+            print("Invalid option. Please select [R], [1], [h], [d], [e], or [q].")
             continue
 
         print(f"\n[Loaded Example: {preloaded['name']}]")
@@ -562,14 +1215,55 @@ def main():
             current_report=report,
             assessment=assessment,
         )
-        guidance_text = format_reframing_guidance(report, assessment, guidance, volume)
+        run_number = len(session_history) + 1
+        now = datetime.now()
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        file_ts = now.strftime("%Y%m%d_%H%M%S")
+        pdf_filename = f"prompt_cost_report_run_{run_number}_{file_ts}.pdf"
 
-        print("\n" + report.summary(include_simulations=False))
-        print(guidance_text)
+        full_report = format_full_report(
+            run_number=run_number,
+            query=query,
+            report=report,
+            assessment=assessment,
+            guidance=guidance,
+            volume=volume,
+            timestamp=timestamp,
+        )
+        markdown_report = format_markdown_report(
+            run_number=run_number,
+            query=query,
+            report=report,
+            assessment=assessment,
+            guidance=guidance,
+            volume=volume,
+            timestamp=timestamp,
+        )
+
+        print(full_report)
+
+        pdf_path: Optional[Path] = None
+        try:
+            dl_choice = input("\nDo you want to download the report? (y/n): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            dl_choice = "n"
+
+        if dl_choice in ("y", "yes"):
+            pdf_path = download_pdf_report(
+                filename=pdf_filename,
+                run_number=run_number,
+                query=query,
+                report=report,
+                assessment=assessment,
+                guidance=guidance,
+                volume=volume,
+                timestamp=timestamp,
+            )
+            print(f"[Downloaded PDF Report to: {pdf_path}]")
 
         # Save to session history
         run_record = {
-            "run": len(session_history) + 1,
+            "run": run_number,
             "model": report.model,
             "total_tokens": report.total_prompt_tokens,
             "output_tokens": output_tokens,
@@ -577,9 +1271,16 @@ def main():
             "monthly_cost": report.monthly_projections.get("custom", report.monthly_projections.get("50k", 0.0)),
             "monthly_volume": volume,
             "query": (query[:40] + "...") if len(query) > 40 else query,
+            "full_query": query,
             "segments_tokens": {k: v for k, v in report.tokens_by_segment.items() if v > 0},
             "report": report,
-            "guidance_text": guidance_text,
+            "assessment": assessment,
+            "guidance": guidance,
+            "timestamp": timestamp,
+            "full_report": full_report,
+            "markdown_report": markdown_report,
+            "pdf_filename": pdf_filename,
+            "pdf_path": pdf_path,
         }
         session_history.append(run_record)
 

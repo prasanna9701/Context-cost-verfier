@@ -14,13 +14,14 @@ This project demonstrates how to use **`context-cost-verifier` (`ccv`)** as an *
    - `history`: Prior multi-turn conversation
    - `query`: The current user question
    - `template`: Chat template format tokens (`<|im_start|>`, etc.)
-2. **Cost Calculation**: Computes exact per-call and monthly projected costs across models:
-   - `qwen2.5-7b` & `llama3.1-8b` (Self-hosted GPU or cloud API)
+2. **Cost Calculation**: Computes exact per-call and monthly projected costs across `PRICING_CATALOG` models:
+   - `qwen2.5-7b`, `qwen2.5-0.5b`, `qwen2.5-7b-selfhosted-t4`, `llama3.1-8b` (Self-hosted GPU or cloud API)
    - `gpt-4o` & `gpt-4o-mini`
    - `claude-3-5-sonnet` & `claude-3-5-haiku`
    - `deepseek-chat`
-3. **Context Reduction & Savings Simulation**: Tells you how much money and prefill latency you save by compressing or pruning retrieved context.
-4. **Multi-Language Support**:
+3. **Interactive Reframing & Missing-Detail Analysis (`interactive.py`)**: Detects missing query details that inflate output tokens and multi-turn retries (product name, return timeframe, item condition/defect status), suggests a context-aware reframed question, and calculates exact savings from single-product KB retrieval.
+4. **Context Reduction & Savings Simulation (`PromptCostVerifier` / API)**: Estimates dollar and prefill-latency savings from pruning retrieved context, few-shot examples, chat history, or output length.
+5. **Multi-Language Support**:
    - **Python**: Direct `from ccv import PromptCostVerifier, calculate_prompt_cost`
    - **Flutter / Dart / Web**: Over lightweight REST API (`POST http://localhost:8000/v1/verify-cost`)
 
@@ -28,30 +29,43 @@ This project demonstrates how to use **`context-cost-verifier` (`ccv`)** as an *
 
 ## Quickstart
 
-### 1. Run the Python Demonstration Suite
+### 1. Run the Interactive Prompt Cost Tester
+```bash
+uv run python prompt_cost_tester/interactive.py
+```
+- Uses **`qwen2.5-7b`** (`Qwen/Qwen2.5-7B-Instruct-AWQ` tokenizer & chat template) with a prebuilt **5-product Return Policy Knowledge Base** (`PRODUCT_CATALOG`) and multi-turn chat history.
+- Prints exact per-segment token counts and costs, monthly volume projections, missing query details driving up cost, a suggested reframed question with single-product KB savings, and session history (`[h]` / `[d]`).
+
+### 2. Run the Python Demonstration Suite
 In this repository's virtual environment:
 ```bash
-python prompt_cost_tester/main.py
+uv run python prompt_cost_tester/main.py
 ```
-This runs 4 automated tests:
-- **Test 1**: Clinical prompt verification with token breakdown and monthly projections.
+This runs 5 automated tests:
+- **Test 1**: Clinical prompt verification with token breakdown and monthly projections (`qwen2.5-7b`).
 - **Test 2**: Cross-model cost comparison (self-hosted vs. frontier APIs).
 - **Test 3**: Context reduction simulation (measuring dollar savings from pruning retrieved docs).
 - **Test 4**: OpenAI standard messages list format.
+- **Test 5**: SynCare developer project-change prompt cost & cross-model comparison.
 
 ---
 
-### 2. Run as a Local HTTP API (For Flutter / SynCare / Web Apps)
+### 3. Run as a Local HTTP API (For Flutter / SynCare / Web Apps)
 Start the built-in HTTP server:
 ```bash
-python -m ccv.server --port 8000
+uv run python -m ccv.server --port 8000
 # or
-ccv api --port 8000
+uv run ccv api --port 8000
 ```
+
+Available endpoints:
+- `GET /health` — Health check
+- `GET /v1/models` — Configured `PRICING_CATALOG` models and tokenizers
+- `POST /v1/verify-cost` (alias `/v1/verify`) — Per-segment token attribution, cost breakdown, projections, and reduction simulations
 
 Then test the API client:
 ```bash
-python prompt_cost_tester/test_api_client.py
+uv run python prompt_cost_tester/test_api_client.py
 ```
 
 Or query via `curl`:
@@ -59,7 +73,7 @@ Or query via `curl`:
 curl -X POST http://localhost:8000/v1/verify-cost \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-4o-mini",
+    "model": "qwen2.5-7b",
     "system": "You are SynCare AI assistant.",
     "retrieved": "Patient vitals: BP 140/90 mmHg, HR 78 bpm.",
     "query": "Is BP elevated?",
@@ -69,7 +83,7 @@ curl -X POST http://localhost:8000/v1/verify-cost \
 
 ---
 
-### 3. Using in Flutter (`SynCare`)
+### 4. Using in Flutter (`SynCare`)
 See [syncare_integration_example.dart](syncare_integration_example.dart) for a complete Dart client that sends prompts to the verifier and parses the cost breakdown.
 
 ---
@@ -86,7 +100,7 @@ report = calculate_prompt_cost(
         "retrieved": "Patient EHR: BP 142/92 mmHg.",
     },
     query="Does this patient have hypertension?",
-    model="gpt-4o-mini",
+    model="qwen2.5-7b",
     monthly_requests=50_000,
 )
 
