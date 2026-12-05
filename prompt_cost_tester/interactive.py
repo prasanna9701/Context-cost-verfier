@@ -217,10 +217,26 @@ def assess_query_completeness(
     }
 
 
+def select_retrieved_kb(matched_products: List[str], full_kb: str) -> Tuple[str, bool]:
+    """Scopes the retrieved KB to only the matched product(s) when specific products are named."""
+    specific = [p for p in matched_products if p != "All 5 products"]
+    if not specific or len(specific) >= len(PRODUCT_CATALOG):
+        return full_kb, False
+    entries = [p for p in PRODUCT_CATALOG if p["name"] in specific]
+    if not entries:
+        return full_kb, False
+    scoped = "Product Return Policy Knowledge Base:\n" + "\n".join(
+        f"{i}. {p['name']}: {p['policy']}" for i, p in enumerate(entries, 1)
+    )
+    return scoped, True
+
+
 def build_reframed_guidance(
     verifier: PromptCostVerifier,
     model_input: str,
     segments: Dict[str, Any],
+    full_kb: str,
+    is_scoped: bool,
     query: str,
     base_output_tokens: int,
     volume: int,
@@ -255,31 +271,45 @@ def build_reframed_guidance(
     else:
         reframed_query = query
 
+    unscoped_report = verifier.calculate_cost(
+        segments={**segments, "retrieved": full_kb},
+        query=query,
+        model=model_input,
+        expected_output_tokens=current_report.expected_output_tokens,
+        monthly_requests=volume,
+    ) if is_scoped else current_report
+
     reframed_report = (
         verifier.calculate_cost(
-            segments=segments,
+            segments={**segments, "retrieved": full_kb},
             query=reframed_query,
             model=model_input,
             expected_output_tokens=base_output_tokens,
             monthly_requests=volume,
         )
         if needs_reframe
-        else current_report
+        else unscoped_report
     )
 
-    scoped_report = verifier.calculate_cost(
-        segments={**segments, "retrieved": single_kb},
-        query=reframed_query,
-        model=model_input,
-        expected_output_tokens=base_output_tokens,
-        monthly_requests=volume,
+    scoped_report = (
+        current_report
+        if (is_scoped and not needs_reframe)
+        else verifier.calculate_cost(
+            segments={**segments, "retrieved": single_kb},
+            query=reframed_query,
+            model=model_input,
+            expected_output_tokens=base_output_tokens,
+            monthly_requests=volume,
+        )
     )
 
     return {
         "needs_reframe": needs_reframe,
+        "is_scoped": is_scoped,
         "target_product": target_product,
         "from_history": from_history,
         "reframed_query": reframed_query,
+        "unscoped_report": unscoped_report,
         "reframed_report": reframed_report,
         "scoped_report": scoped_report,
     }
@@ -312,10 +342,39 @@ def _collect_scenario_rows(
     guidance: Dict[str, Any],
     volume: int,
 ) -> List[Dict[str, Any]]:
-    """Builds comparison rows for Current vs. Reframed vs. Scoped KB scenarios."""
+    """Builds comparison rows for Unscoped / Current vs. Reframed vs. Scoped KB scenarios."""
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    unscoped_report = guidance["unscoped_report"]
     reframed_report = guidance["reframed_report"]
     scoped_report = guidance["scoped_report"]
+
+    if guidance["is_scoped"] and assessment["status"] == "COMPLETE":
+        unscoped_cost = unscoped_report.total_cost_per_request
+        sc_cost = report.total_cost_per_request
+        saved = unscoped_cost - sc_cost
+        pct = (saved / unscoped_cost * 100.0) if unscoped_cost > 0 else 0.0
+        return [
+            {
+                "label": "Unscoped 5-Product KB",
+                "in_tok": unscoped_report.total_prompt_tokens,
+                "out_tok": unscoped_report.expected_output_tokens,
+                "turns": 1,
+                "resolved_cost": unscoped_cost,
+                "monthly_cost": unscoped_cost * volume,
+                "saved_pct": 0.0,
+                "monthly_saved": 0.0,
+            },
+            {
+                "label": "Current (Single-Product KB)",
+                "in_tok": report.total_prompt_tokens,
+                "out_tok": report.expected_output_tokens,
+                "turns": 1,
+                "resolved_cost": sc_cost,
+                "monthly_cost": sc_cost * volume,
+                "saved_pct": pct,
+                "monthly_saved": saved * volume,
+            },
+        ]
 
     rows: List[Dict[str, Any]] = [
         {
@@ -330,7 +389,7 @@ def _collect_scenario_rows(
         }
     ]
 
-    if assessment["status"] == "INCOMPLETE":
+    if assessment["status"] == "INCOMPLETE" and not guidance["is_scoped"]:
         ref_cost = reframed_report.total_cost_per_request
         ref_saved = current_resolved - ref_cost
         ref_pct = (ref_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
@@ -466,7 +525,7 @@ def format_full_report(
         lines.append("    * None: product name, timeframe, and condition are all specified.")
 
     scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
-    ret_before = report.tokens_by_segment.get("retrieved", 0)
+    ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
     ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
     source_note = " (from chat history)" if guidance["from_history"] else ""
     lines.extend([
@@ -634,6 +693,69 @@ def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC",
                 cell.get_text().set_fontweight("bold")
 
 
+class _PdfFlow:
+    """Tracks vertical cursor across 8.5x11 PDF pages so boxes, tables, and charts never overlap."""
+
+    def __init__(self, run_number: int, model: str, volume: int, timestamp: str):
+        self.run_number = run_number
+        self.model = model
+        self.volume = volume
+        self.timestamp = timestamp
+        self.pages: List[plt.Figure] = []
+        self.fig: Optional[plt.Figure] = None
+        self.y = 0.965
+        self.bottom_margin = 0.06
+
+    def new_page(self, subtitle: Optional[str] = None) -> None:
+        fig = plt.figure(figsize=(8.5, 11.0))
+        fig.patch.set_facecolor("#FFFFFF")
+        self.fig = fig
+        self.pages.append(fig)
+        if len(self.pages) == 1:
+            fig.add_artist(FancyBboxPatch(
+                (0.05, 0.905), 0.90, 0.062, boxstyle="round,pad=0.004,rounding_size=0.008",
+                facecolor="#0F172A", edgecolor="none", transform=fig.transFigure,
+            ))
+            fig.text(0.068, 0.943, "PROMPT COST VERIFICATION REPORT", color="#FFFFFF", fontsize=14, fontweight="bold")
+            fig.text(
+                0.068, 0.917,
+                f"Run #{self.run_number}   |   Generated: {self.timestamp}   |   Model: {self.model}   |   Target Volume: {self.volume:,} calls/mo",
+                color="#CBD5E1", fontsize=8.5,
+            )
+            self.y = 0.888
+        else:
+            banner_title = subtitle or f"PROMPT COST VERIFICATION REPORT (Cont. - Run #{self.run_number})"
+            fig.add_artist(FancyBboxPatch(
+                (0.05, 0.918), 0.90, 0.048, boxstyle="round,pad=0.004,rounding_size=0.008",
+                facecolor="#0F172A", edgecolor="none", transform=fig.transFigure,
+            ))
+            fig.text(0.068, 0.946, banner_title, color="#FFFFFF", fontsize=12.5, fontweight="bold")
+            fig.text(
+                0.068, 0.925,
+                f"Run #{self.run_number}  |  Model: {self.model}  |  Generated: {self.timestamp}",
+                color="#CBD5E1", fontsize=8.5,
+            )
+            self.y = 0.898
+
+    def ensure_space(self, needed_h: float, cont_title: Optional[str] = None) -> None:
+        if self.fig is None or (self.y - needed_h) < self.bottom_margin:
+            self.new_page(subtitle=cont_title)
+
+    def section_heading(self, title: str, needed_body_h: float = 0.08, cont_title: Optional[str] = None) -> None:
+        self.ensure_space(0.028 + needed_body_h, cont_title=cont_title)
+        self.y -= 0.018
+        self.fig.text(0.05, self.y, title, color="#0F172A", fontsize=10.5, fontweight="bold", va="bottom")
+        self.y -= 0.010
+
+    def finalize(self, pdf: PdfPages) -> None:
+        total = len(self.pages)
+        for idx, fig in enumerate(self.pages, 1):
+            fig.text(0.5, 0.025, f"Page {idx} of {total}  •  Context Cost Verifier (ccv)",
+                     ha="center", color="#94A3B8", fontsize=8)
+            pdf.savefig(fig)
+            plt.close(fig)
+
+
 def generate_pdf_report(
     out_path: Path,
     run_number: int,
@@ -644,288 +766,317 @@ def generate_pdf_report(
     volume: int,
     timestamp: str,
 ) -> Path:
-    """Generates a detailed 2-page PDF cost verification & reframing report."""
+    """Generates a reactive multi-page PDF cost verification & reframing report sized to its content."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
     baseline_out = guidance["reframed_report"].expected_output_tokens
     proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
     scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+    active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
+    is_complete = assessment["status"] == "COMPLETE"
+
+    flow = _PdfFlow(run_number, report.model, volume, timestamp)
+    flow.new_page()
+
+    # User query card (height scales with wrapped query line count)
+    wrapped_query = textwrap.fill(f'"{query}"', width=94)
+    q_lines = wrapped_query.count("\n") + 1
+    q_box_h = 0.044 + q_lines * 0.0165
+    flow.ensure_space(q_box_h)
+    q_bottom = flow.y - q_box_h
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.05, q_bottom), 0.90, q_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
+        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+    ))
+    flow.fig.text(0.065, flow.y - 0.018, "USER QUERY", color="#475569", fontsize=8, fontweight="bold")
+    badge_bg = "#DCFCE7" if is_complete else "#FEF3C7"
+    badge_fg = "#166534" if is_complete else "#92400E"
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.735, flow.y - 0.027), 0.20, 0.022, boxstyle="round,pad=0.002,rounding_size=0.006",
+        facecolor=badge_bg, edgecolor=badge_fg, linewidth=0.7, transform=flow.fig.transFigure,
+    ))
+    flow.fig.text(0.835, flow.y - 0.016, f"{assessment['status']} (~{assessment['estimated_turns']} turn(s))",
+                  color=badge_fg, fontsize=7.5, fontweight="bold", ha="center", va="center")
+    flow.fig.text(0.065, flow.y - 0.036, wrapped_query, color="#0F172A", fontsize=9, va="top", linespacing=1.3)
+    flow.y = q_bottom - 0.018
+
+    # 1. Executive Summary KPI cards
+    kpi_h = 0.072
+    flow.section_heading("1. EXECUTIVE SUMMARY", needed_body_h=kpi_h)
+    kpis = [
+        ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
+        ("EXPECTED OUTPUT", f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
+        ("SINGLE-CALL COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
+        ("RESOLVED COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+    ]
+    card_w = 0.213
+    kpi_bottom = flow.y - kpi_h
+    for idx, (label, val, sub) in enumerate(kpis):
+        x0 = 0.05 + idx * (card_w + 0.016)
+        flow.fig.add_artist(FancyBboxPatch(
+            (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
+            facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+        ))
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.057, label, color="#64748B", fontsize=7.5, fontweight="bold")
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.028, val, color="#0F172A", fontsize=12.5, fontweight="bold")
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.008, sub, color="#475569", fontsize=7.5)
+    flow.y = kpi_bottom - 0.018
+
+    # 2. Segment Token & Cost Breakdown (height scales with active segments)
+    seg_table_rows = [
+        [
+            seg,
+            f"{count:,}",
+            f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
+            f"${report.cost_by_segment.get(seg, 0.0):.6f}",
+            f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
+        ]
+        for seg, count in active_segs
+    ]
+    seg_table_rows.append([
+        "TOTAL (Input)",
+        f"{report.total_prompt_tokens:,}",
+        "100.0%",
+        f"${report.input_cost_per_request:.6f}",
+        f"${report.input_cost_per_request * volume:.2f}",
+    ])
+    seg_table_rows.append([
+        "Output (Est.)",
+        f"{report.expected_output_tokens:,}",
+        "-",
+        f"${report.output_cost_per_request:.6f}",
+        f"${report.output_cost_per_request * volume:.2f}",
+    ])
+    seg_h = max(0.20, (len(seg_table_rows) + 1) * 0.027 + 0.02)
+    flow.section_heading("2. SEGMENT TOKEN & COST BREAKDOWN", needed_body_h=seg_h)
+    seg_bottom = flow.y - seg_h
+
+    ax_tbl = flow.fig.add_axes([0.05, seg_bottom, 0.475, seg_h])
+    ax_tbl.axis("off")
+    seg_tbl = ax_tbl.table(
+        cellText=seg_table_rows,
+        colLabels=["Segment", "Tokens", "Share %", "Cost / Req", f"Mo ({volume:,})"],
+        colWidths=[0.28, 0.14, 0.16, 0.22, 0.20],
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(seg_table_rows) + 1):
+        seg_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(seg_tbl, bold_last=True, font_size=7.8)
+    seg_tbl.scale(1.0, 1.32)
+
+    bar_pad_b = 0.042
+    ax_bar = flow.fig.add_axes([0.645, seg_bottom + bar_pad_b, 0.305, max(0.14, seg_h - bar_pad_b - 0.01)])
+    seg_names = [s for s, _ in reversed(active_segs)]
+    seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
+    seg_counts = [c for _, c in reversed(active_segs)]
+    colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
+    bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
+    ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.40)
+    ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=8, color="#334155")
+    ax_bar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    ax_bar.spines["top"].set_visible(False)
+    ax_bar.spines["right"].set_visible(False)
+    ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
+    for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
+        ax_bar.text(bar.get_width() + max(seg_pcts or [10]) * 0.02, bar.get_y() + bar.get_height() / 2,
+                    f"{cnt} ({pct:.1f}%)", va="center", fontsize=7, color="#0F172A")
+    flow.y = seg_bottom - 0.018
+
+    # 3. Monthly Volume Projections
+    has_retry = assessment["retry_multiplier"] > 1.0
+    proj_headers = ["Monthly Volume", "Input Cost", "Output Cost", "Single-Call Total"]
+    if has_retry:
+        proj_headers.append(f"Resolved (~{assessment['estimated_turns']} turns)")
+    proj_cells = []
+    for label, count, single, resolved in proj_rows:
+        row = [
+            label,
+            f"${report.input_cost_per_request * count:,.2f}",
+            f"${report.output_cost_per_request * count:,.2f}",
+            f"${single:,.2f}",
+        ]
+        if has_retry:
+            row.append(f"${resolved:,.2f}")
+        proj_cells.append(row)
+    proj_h = (len(proj_cells) + 1) * 0.029 + 0.02
+    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS", needed_body_h=proj_h)
+    proj_bottom = flow.y - proj_h
+    ax_proj = flow.fig.add_axes([0.05, proj_bottom, 0.90, proj_h])
+    ax_proj.axis("off")
+    proj_tbl = ax_proj.table(cellText=proj_cells, colLabels=proj_headers, loc="upper center", cellLoc="right")
+    for r in range(len(proj_cells) + 1):
+        proj_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(proj_tbl, font_size=8.2)
+    proj_tbl.scale(1.0, 1.42)
+
+    # ---- Start Optimization & Reframing Page ----
+    opt_title = "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS"
+    flow.new_page(subtitle=opt_title)
+
+    # 4. Query Completeness & Missing Cost Drivers (box expands dynamically with bullet count!)
+    matched_val = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
+    tf_val = "Present" if assessment["has_timeframe"] else ("N/A (policy info)" if assessment["asks_policy_info"] else "MISSING")
+    cond_val = "Present" if assessment["has_condition"] else "MISSING"
+    checks = [
+        ("Product Name", matched_val, matched_val != "MISSING"),
+        ("Return Timeframe", tf_val, tf_val != "MISSING"),
+        ("Condition / Defect", cond_val, cond_val != "MISSING"),
+    ]
+
+    if assessment["cost_drivers"]:
+        wrapped_drivers = [
+            textwrap.fill(f"• Missing {d['item']}: {d['reason']}", width=102)
+            for d in assessment["cost_drivers"]
+        ]
+    else:
+        wrapped_drivers = ["• None: product name, timeframe, and condition are all specified (1-turn resolution)."]
+
+    line_step = 0.0165
+    bullet_gap = 0.011
+    drivers_text_h = sum((b.count("\n") + 1) * line_step + bullet_gap for b in wrapped_drivers)
+    drivers_box_h = 0.022 + drivers_text_h
+    badge_h = 0.048
+    sec4_h = badge_h + 0.014 + drivers_box_h
+
+    flow.section_heading("4. QUERY COMPLETENESS & MISSING COST DRIVERS", needed_body_h=sec4_h, cont_title=opt_title)
+    badge_bottom = flow.y - badge_h
+    chk_w = 0.288
+    for idx, (lbl, val, ok) in enumerate(checks):
+        x0 = 0.05 + idx * (chk_w + 0.018)
+        bg = "#F0FDF4" if ok else "#FEF2F2"
+        bd = "#86EFAC" if ok else "#FCA5A5"
+        fg = "#166534" if ok else "#991B1B"
+        flow.fig.add_artist(FancyBboxPatch(
+            (x0, badge_bottom), chk_w, badge_h, boxstyle="round,pad=0.003,rounding_size=0.006",
+            facecolor=bg, edgecolor=bd, linewidth=0.8, transform=flow.fig.transFigure,
+        ))
+        flow.fig.text(x0 + 0.012, badge_bottom + 0.031, lbl, color="#475569", fontsize=7.5, fontweight="bold")
+        flow.fig.text(x0 + 0.012, badge_bottom + 0.010, textwrap.shorten(val, width=32, placeholder="..."),
+                      color=fg, fontsize=8.5, fontweight="bold")
+
+    drivers_bottom = badge_bottom - 0.014 - drivers_box_h
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.05, drivers_bottom), 0.90, drivers_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
+        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+    ))
+    y_drv = drivers_bottom + drivers_box_h - 0.014
+    for idx, bullet in enumerate(wrapped_drivers):
+        col = "#0F172A" if assessment["cost_drivers"] else "#166534"
+        wt = "normal" if assessment["cost_drivers"] else "bold"
+        flow.fig.text(0.065, y_drv, bullet, color=col, fontsize=8.2, fontweight=wt, va="top", linespacing=1.28)
+        y_drv -= (bullet.count("\n") + 1) * line_step + bullet_gap
+    flow.y = drivers_bottom - 0.018
+
+    # 5. Question Reframing & Cost Comparison (callout + table + bar chart sized dynamically)
+    ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
+    ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
+    source_note = " (from chat history)" if guidance["from_history"] else ""
+    wrapped_reframe = textwrap.fill(f'"{guidance["reframed_query"]}"', width=94)
+    ref_lines = wrapped_reframe.count("\n") + 1
+    ref_box_h = 0.052 + ref_lines * 0.0165
+    comp_h = (len(scenario_rows) + 1) * 0.029 + 0.014
+    cbar_h = max(0.105, len(scenario_rows) * 0.038 + 0.035)
+    sec5_h = ref_box_h + 0.014 + comp_h + 0.042 + cbar_h
+
+    flow.section_heading("5. QUESTION REFRAMING & COST COMPARISON", needed_body_h=sec5_h, cont_title=opt_title)
+    ref_bottom = flow.y - ref_box_h
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.05, ref_bottom), 0.90, ref_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
+        facecolor="#EFF6FF", edgecolor="#3B82F6", linewidth=0.9, transform=flow.fig.transFigure,
+    ))
+    flow.fig.text(
+        0.065, flow.y - 0.016,
+        f"Target Product{source_note}: {guidance['target_product']}   |   "
+        f"Single-Product KB Scope: retrieved {ret_before} -> {ret_after} tok",
+        color="#1E40AF", fontsize=8.2, fontweight="bold",
+    )
+    reframe_label = "Suggested Reframed Question:" if guidance["needs_reframe"] else "Current Question (Already Complete):"
+    flow.fig.text(0.065, flow.y - 0.036, reframe_label, color="#475569", fontsize=7.8, fontweight="bold")
+    flow.fig.text(0.065, flow.y - 0.053, wrapped_reframe, color="#0F172A", fontsize=8.5, va="top", linespacing=1.28)
+
+    comp_bottom = ref_bottom - 0.014 - comp_h
+    ax_comp = flow.fig.add_axes([0.05, comp_bottom, 0.90, comp_h])
+    ax_comp.axis("off")
+    comp_cells = [
+        [
+            r["label"],
+            f"{r['in_tok']:,}",
+            f"{r['out_tok']:,}",
+            str(r["turns"]),
+            f"${r['resolved_cost']:.6f}",
+            f"${r['monthly_cost']:.2f}",
+            f"-{r['saved_pct']:.1f}% (${r['monthly_saved']:,.2f})" if r["saved_pct"] > 0 else "-",
+        ]
+        for r in scenario_rows
+    ]
+    comp_tbl = ax_comp.table(
+        cellText=comp_cells,
+        colLabels=["Scenario", "In Tok", "Out Tok", "Turns", "Resolved / Q", f"Mo ({volume:,})", "Savings"],
+        colWidths=[0.27, 0.09, 0.09, 0.07, 0.14, 0.13, 0.21],
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(comp_cells) + 1):
+        comp_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(comp_tbl, font_size=7.8)
+    comp_tbl.scale(1.0, 1.42)
+
+    cbar_bottom = comp_bottom - 0.018 - cbar_h
+    ax_cbar = flow.fig.add_axes([0.27, cbar_bottom + 0.025, 0.64, max(0.08, cbar_h - 0.03)])
+    c_labels = [r["label"] for r in reversed(scenario_rows)]
+    c_costs = [r["monthly_cost"] for r in reversed(scenario_rows)]
+    c_saves = [r["saved_pct"] for r in reversed(scenario_rows)]
+    c_colors = []
+    for r in reversed(scenario_rows):
+        if r["saved_pct"] == 0:
+            c_colors.append("#DC2626" if not is_complete else "#64748B")
+        elif "Single-Product" in r["label"]:
+            c_colors.append("#16A34A")
+        else:
+            c_colors.append("#2563EB")
+    cbars = ax_cbar.barh(c_labels, c_costs, color=c_colors, height=0.55)
+    ax_cbar.set_xlim(0, max(c_costs or [1.0]) * 1.38)
+    ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=8, color="#334155")
+    ax_cbar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    ax_cbar.spines["top"].set_visible(False)
+    ax_cbar.spines["right"].set_visible(False)
+    ax_cbar.grid(axis="x", linestyle="--", alpha=0.35)
+    for bar, cost, sav in zip(cbars, c_costs, c_saves):
+        lbl_txt = f"${cost:.2f}/mo" + (f" (-{sav:.1f}%)" if sav > 0 else "")
+        ax_cbar.text(bar.get_width() + max(c_costs or [1.0]) * 0.02, bar.get_y() + bar.get_height() / 2,
+                     lbl_txt, va="center", fontsize=7.5, fontweight="bold", color="#0F172A")
+    flow.y = cbar_bottom - 0.015
+
+    # 6. Optimization Insights & Context Summary
+    insight_lines: List[str] = list(report.savings_insights)
+    best_row = scenario_rows[-1]
+    if best_row["monthly_saved"] > 0:
+        insight_lines.append(
+            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
+            f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
+        )
+    insight_lines.append(
+        f"Evaluated KB Context: {len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG; "
+        f"active segments: {', '.join(s for s, _ in active_segs)}."
+    )
+    wrapped_insights = [textwrap.fill(f"• {ins}", width=102) for ins in insight_lines]
+    ins_text_h = sum((w.count("\n") + 1) * 0.016 + 0.008 for w in wrapped_insights)
+    ins_box_h = 0.020 + ins_text_h
+
+    flow.section_heading("6. OPTIMIZATION INSIGHTS & CONTEXT SUMMARY", needed_body_h=ins_box_h, cont_title=opt_title)
+    ins_bottom = flow.y - ins_box_h
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.05, ins_bottom), 0.90, ins_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
+        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+    ))
+    y_ins = ins_bottom + ins_box_h - 0.013
+    for w_ins in wrapped_insights:
+        flow.fig.text(0.065, y_ins, w_ins, color="#0F172A", fontsize=8.0, va="top", linespacing=1.26)
+        y_ins -= (w_ins.count("\n") + 1) * 0.016 + 0.008
 
     with PdfPages(out_path) as pdf:
-        # ---- PAGE 1: Executive Summary, Segment Breakdown & Monthly Projections ----
-        fig = plt.figure(figsize=(8.5, 11.0))
-        fig.patch.set_facecolor("#FFFFFF")
-
-        # Header banner
-        fig.add_artist(FancyBboxPatch((0.05, 0.905), 0.90, 0.062, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                      facecolor="#0F172A", edgecolor="none", transform=fig.transFigure))
-        fig.text(0.068, 0.943, "PROMPT COST VERIFICATION REPORT", color="#FFFFFF", fontsize=14, fontweight="bold")
-        fig.text(
-            0.068, 0.917,
-            f"Run #{run_number}   |   Generated: {timestamp}   |   Model: {report.model}   |   Target Volume: {volume:,} calls/mo",
-            color="#CBD5E1", fontsize=8.5,
-        )
-
-        # User query card + status badge
-        fig.add_artist(FancyBboxPatch((0.05, 0.818), 0.90, 0.072, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                      facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig.transFigure))
-        fig.text(0.065, 0.872, "USER QUERY", color="#475569", fontsize=8, fontweight="bold")
-        is_complete = assessment["status"] == "COMPLETE"
-        badge_bg = "#DCFCE7" if is_complete else "#FEF3C7"
-        badge_fg = "#166534" if is_complete else "#92400E"
-        fig.add_artist(FancyBboxPatch((0.735, 0.863), 0.20, 0.022, boxstyle="round,pad=0.002,rounding_size=0.006",
-                                      facecolor=badge_bg, edgecolor=badge_fg, linewidth=0.7, transform=fig.transFigure))
-        fig.text(0.835, 0.874, f"{assessment['status']} (~{assessment['estimated_turns']} turn(s))",
-                 color=badge_fg, fontsize=7.5, fontweight="bold", ha="center", va="center")
-        wrapped_query = textwrap.fill(f'"{query}"', width=96)
-        fig.text(0.065, 0.854, wrapped_query, color="#0F172A", fontsize=9, va="top")
-
-        # 1. Executive Summary KPI cards
-        fig.text(0.05, 0.793, "1. EXECUTIVE SUMMARY", color="#0F172A", fontsize=10.5, fontweight="bold")
-        kpis = [
-            ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
-            ("EXPECTED OUTPUT", f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
-            ("SINGLE-CALL COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
-            ("RESOLVED COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
-        ]
-        card_w = 0.213
-        for idx, (label, val, sub) in enumerate(kpis):
-            x0 = 0.05 + idx * (card_w + 0.016)
-            fig.add_artist(FancyBboxPatch((x0, 0.708), card_w, 0.072, boxstyle="round,pad=0.003,rounding_size=0.008",
-                                          facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig.transFigure))
-            fig.text(x0 + 0.012, 0.765, label, color="#64748B", fontsize=7.5, fontweight="bold")
-            fig.text(x0 + 0.012, 0.736, val, color="#0F172A", fontsize=12.5, fontweight="bold")
-            fig.text(x0 + 0.012, 0.716, sub, color="#475569", fontsize=7.5)
-
-        # 2. Segment Token & Cost Breakdown
-        fig.text(0.05, 0.678, "2. SEGMENT TOKEN & COST BREAKDOWN", color="#0F172A", fontsize=10.5, fontweight="bold")
-        active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
-
-        ax_tbl = fig.add_axes([0.05, 0.355, 0.475, 0.305])
-        ax_tbl.axis("off")
-        seg_table_rows = [
-            [
-                seg,
-                f"{count:,}",
-                f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
-                f"${report.cost_by_segment.get(seg, 0.0):.6f}",
-                f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
-            ]
-            for seg, count in active_segs
-        ]
-        seg_table_rows.append([
-            "TOTAL (Input)",
-            f"{report.total_prompt_tokens:,}",
-            "100.0%",
-            f"${report.input_cost_per_request:.6f}",
-            f"${report.input_cost_per_request * volume:.2f}",
-        ])
-        seg_table_rows.append([
-            "Output (Est.)",
-            f"{report.expected_output_tokens:,}",
-            "-",
-            f"${report.output_cost_per_request:.6f}",
-            f"${report.output_cost_per_request * volume:.2f}",
-        ])
-        seg_tbl = ax_tbl.table(
-            cellText=seg_table_rows,
-            colLabels=["Segment", "Tokens", "Share %", "Cost / Req", f"Mo ({volume:,})"],
-            colWidths=[0.28, 0.14, 0.16, 0.22, 0.20],
-            loc="upper center",
-            cellLoc="right",
-        )
-        for r in range(len(seg_table_rows) + 1):
-            seg_tbl[(r, 0)].get_text().set_ha("left")
-        _style_pdf_table(seg_tbl, bold_last=True, font_size=7.8)
-        seg_tbl.scale(1.0, 1.35)
-
-        ax_bar = fig.add_axes([0.645, 0.38, 0.305, 0.27])
-        seg_names = [s for s, _ in reversed(active_segs)]
-        seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
-        seg_counts = [c for _, c in reversed(active_segs)]
-        colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
-        bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
-        ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.38)
-        ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=8, color="#334155")
-        ax_bar.tick_params(axis="both", labelsize=7.5, colors="#334155")
-        ax_bar.spines["top"].set_visible(False)
-        ax_bar.spines["right"].set_visible(False)
-        ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
-        for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
-            ax_bar.text(bar.get_width() + 0.8, bar.get_y() + bar.get_height() / 2,
-                        f"{cnt} ({pct:.1f}%)", va="center", fontsize=7, color="#0F172A")
-
-        # 3. Monthly Volume Projections
-        fig.text(0.05, 0.312, "3. MONTHLY VOLUME PROJECTIONS", color="#0F172A", fontsize=10.5, fontweight="bold")
-        ax_proj = fig.add_axes([0.05, 0.075, 0.90, 0.22])
-        ax_proj.axis("off")
-        has_retry = assessment["retry_multiplier"] > 1.0
-        proj_headers = ["Monthly Volume", "Input Cost", "Output Cost", "Single-Call Total"]
-        if has_retry:
-            proj_headers.append(f"Resolved (~{assessment['estimated_turns']} turns)")
-        proj_cells = []
-        for label, count, single, resolved in proj_rows:
-            row = [
-                label,
-                f"${report.input_cost_per_request * count:,.2f}",
-                f"${report.output_cost_per_request * count:,.2f}",
-                f"${single:,.2f}",
-            ]
-            if has_retry:
-                row.append(f"${resolved:,.2f}")
-            proj_cells.append(row)
-        proj_tbl = ax_proj.table(
-            cellText=proj_cells,
-            colLabels=proj_headers,
-            loc="upper center",
-            cellLoc="right",
-        )
-        for r in range(len(proj_cells) + 1):
-            proj_tbl[(r, 0)].get_text().set_ha("left")
-        _style_pdf_table(proj_tbl, font_size=8.2)
-        proj_tbl.scale(1.0, 1.45)
-
-        fig.text(0.5, 0.025, "Page 1 of 2  •  Context Cost Verifier (ccv)", ha="center", color="#94A3B8", fontsize=8)
-        pdf.savefig(fig)
-        plt.close(fig)
-
-        # ---- PAGE 2: Missing Details, Reframing Comparison & Insights ----
-        fig2 = plt.figure(figsize=(8.5, 11.0))
-        fig2.patch.set_facecolor("#FFFFFF")
-
-        fig2.add_artist(FancyBboxPatch((0.05, 0.918), 0.90, 0.048, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                       facecolor="#0F172A", edgecolor="none", transform=fig2.transFigure))
-        fig2.text(0.068, 0.946, "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS",
-                  color="#FFFFFF", fontsize=12.5, fontweight="bold")
-        fig2.text(0.068, 0.925, f"Run #{run_number}  |  Model: {report.model}  |  Generated: {timestamp}",
-                  color="#CBD5E1", fontsize=8.5)
-
-        # 4. Query Completeness & Missing Cost Drivers
-        fig2.text(0.05, 0.892, "4. QUERY COMPLETENESS & MISSING COST DRIVERS", color="#0F172A", fontsize=10.5, fontweight="bold")
-        matched_val = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
-        tf_val = "Present" if assessment["has_timeframe"] else ("N/A (policy info)" if assessment["asks_policy_info"] else "MISSING")
-        cond_val = "Present" if assessment["has_condition"] else "MISSING"
-        checks = [
-            ("Product Name", matched_val, matched_val != "MISSING"),
-            ("Return Timeframe", tf_val, tf_val != "MISSING"),
-            ("Condition / Defect", cond_val, cond_val != "MISSING"),
-        ]
-        chk_w = 0.288
-        for idx, (lbl, val, ok) in enumerate(checks):
-            x0 = 0.05 + idx * (chk_w + 0.018)
-            bg = "#F0FDF4" if ok else "#FEF2F2"
-            bd = "#86EFAC" if ok else "#FCA5A5"
-            fg = "#166534" if ok else "#991B1B"
-            fig2.add_artist(FancyBboxPatch((x0, 0.832), chk_w, 0.048, boxstyle="round,pad=0.003,rounding_size=0.006",
-                                           facecolor=bg, edgecolor=bd, linewidth=0.8, transform=fig2.transFigure))
-            fig2.text(x0 + 0.012, 0.863, lbl, color="#475569", fontsize=7.5, fontweight="bold")
-            fig2.text(x0 + 0.012, 0.842, textwrap.shorten(val, width=32, placeholder="..."), color=fg, fontsize=8.5, fontweight="bold")
-
-        fig2.add_artist(FancyBboxPatch((0.05, 0.675), 0.90, 0.142, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                       facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig2.transFigure))
-        y_cursor = 0.802
-        if assessment["cost_drivers"]:
-            for driver in assessment["cost_drivers"]:
-                bullet = textwrap.fill(f"• Missing {driver['item']}: {driver['reason']}", width=102)
-                fig2.text(0.065, y_cursor, bullet, color="#0F172A", fontsize=8.2, va="top")
-                y_cursor -= 0.0175 * (bullet.count("\n") + 1) + 0.008
-        else:
-            fig2.text(0.065, y_cursor, "• None: product name, timeframe, and condition are all specified (1-turn resolution).",
-                      color="#166534", fontsize=8.5, va="top", fontweight="bold")
-
-        # 5. Question Reframing & Cost Comparison
-        fig2.text(0.05, 0.646, "5. QUESTION REFRAMING & COST COMPARISON", color="#0F172A", fontsize=10.5, fontweight="bold")
-        ret_before = report.tokens_by_segment.get("retrieved", 0)
-        ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
-        source_note = " (from chat history)" if guidance["from_history"] else ""
-
-        fig2.add_artist(FancyBboxPatch((0.05, 0.548), 0.90, 0.084, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                       facecolor="#EFF6FF", edgecolor="#3B82F6", linewidth=0.9, transform=fig2.transFigure))
-        fig2.text(
-            0.065, 0.617,
-            f"Target Product{source_note}: {guidance['target_product']}   |   "
-            f"Single-Product KB Scope: retrieved {ret_before} -> {ret_after} tok",
-            color="#1E40AF", fontsize=8.2, fontweight="bold",
-        )
-        reframe_label = "Suggested Reframed Question:" if guidance["needs_reframe"] else "Current Question (Already Complete):"
-        fig2.text(0.065, 0.596, reframe_label, color="#475569", fontsize=7.8, fontweight="bold")
-        fig2.text(0.065, 0.578, textwrap.fill(f'"{guidance["reframed_query"]}"', width=96),
-                  color="#0F172A", fontsize=8.5, va="top")
-
-        ax_comp = fig2.add_axes([0.05, 0.415, 0.90, 0.12])
-        ax_comp.axis("off")
-        comp_cells = [
-            [
-                r["label"],
-                f"{r['in_tok']:,}",
-                f"{r['out_tok']:,}",
-                str(r["turns"]),
-                f"${r['resolved_cost']:.6f}",
-                f"${r['monthly_cost']:.2f}",
-                f"-{r['saved_pct']:.1f}% (${r['monthly_saved']:,.2f})" if r["saved_pct"] > 0 else "-",
-            ]
-            for r in scenario_rows
-        ]
-        comp_tbl = ax_comp.table(
-            cellText=comp_cells,
-            colLabels=["Scenario", "In Tok", "Out Tok", "Turns", "Resolved / Q", f"Mo ({volume:,})", "Savings"],
-            colWidths=[0.27, 0.09, 0.09, 0.07, 0.14, 0.13, 0.21],
-            loc="upper center",
-            cellLoc="right",
-        )
-        for r in range(len(comp_cells) + 1):
-            comp_tbl[(r, 0)].get_text().set_ha("left")
-        _style_pdf_table(comp_tbl, font_size=7.8)
-        comp_tbl.scale(1.0, 1.45)
-
-        ax_cbar = fig2.add_axes([0.27, 0.255, 0.64, 0.135])
-        c_labels = [r["label"] for r in reversed(scenario_rows)]
-        c_costs = [r["monthly_cost"] for r in reversed(scenario_rows)]
-        c_saves = [r["saved_pct"] for r in reversed(scenario_rows)]
-        c_colors = []
-        for r in reversed(scenario_rows):
-            if r["saved_pct"] == 0:
-                c_colors.append("#DC2626" if not is_complete else "#64748B")
-            elif "Single-Product" in r["label"]:
-                c_colors.append("#16A34A")
-            else:
-                c_colors.append("#2563EB")
-        cbars = ax_cbar.barh(c_labels, c_costs, color=c_colors, height=0.55)
-        ax_cbar.set_xlim(0, max(c_costs or [1.0]) * 1.35)
-        ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=8, color="#334155")
-        ax_cbar.tick_params(axis="both", labelsize=7.5, colors="#334155")
-        ax_cbar.spines["top"].set_visible(False)
-        ax_cbar.spines["right"].set_visible(False)
-        ax_cbar.grid(axis="x", linestyle="--", alpha=0.35)
-        for bar, cost, sav in zip(cbars, c_costs, c_saves):
-            lbl_txt = f"${cost:.2f}/mo" + (f" (-{sav:.1f}%)" if sav > 0 else "")
-            ax_cbar.text(bar.get_width() + max(c_costs or [1.0]) * 0.02, bar.get_y() + bar.get_height() / 2,
-                         lbl_txt, va="center", fontsize=7.5, fontweight="bold", color="#0F172A")
-
-        # 6. Optimization Insights & Context Summary
-        fig2.text(0.05, 0.190, "6. OPTIMIZATION INSIGHTS & CONTEXT SUMMARY", color="#0F172A", fontsize=10.5, fontweight="bold")
-        fig2.add_artist(FancyBboxPatch((0.05, 0.052), 0.90, 0.125, boxstyle="round,pad=0.004,rounding_size=0.008",
-                                       facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=fig2.transFigure))
-        insight_lines: List[str] = list(report.savings_insights)
-        best_row = scenario_rows[-1]
-        if best_row["monthly_saved"] > 0:
-            insight_lines.append(
-                f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
-                f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
-            )
-        insight_lines.append(
-            f"Evaluated KB Context: {len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG; "
-            f"active segments: {', '.join(s for s, _ in active_segs)}."
-        )
-        y_ins = 0.165
-        for ins in insight_lines[:4]:
-            wrapped_ins = textwrap.fill(f"• {ins}", width=104)
-            fig2.text(0.065, y_ins, wrapped_ins, color="#0F172A", fontsize=8.0, va="top")
-            y_ins -= 0.017 * (wrapped_ins.count("\n") + 1) + 0.006
-
-        fig2.text(0.5, 0.025, "Page 2 of 2  •  Context Cost Verifier (ccv)", ha="center", color="#94A3B8", fontsize=8)
-        pdf.savefig(fig2)
-        plt.close(fig2)
+        flow.finalize(pdf)
 
     return out_path
 
@@ -1188,11 +1339,12 @@ def main():
 
         assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
         output_tokens = assessment["adjusted_output_tokens"]
+        scoped_retrieved, is_scoped = select_retrieved_kb(assessment["matched_products"], retrieved)
         segments = {
             "system": system,
             "instructions": instructions,
             "examples": examples,
-            "retrieved": retrieved,
+            "retrieved": scoped_retrieved,
             "history": history_data,
         }
 
@@ -1209,6 +1361,8 @@ def main():
             verifier=verifier,
             model_input=model_input,
             segments=segments,
+            full_kb=retrieved,
+            is_scoped=is_scoped,
             query=query,
             base_output_tokens=base_output_tokens,
             volume=volume,
