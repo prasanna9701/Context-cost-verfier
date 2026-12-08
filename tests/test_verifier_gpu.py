@@ -146,6 +146,20 @@ def test_interactive_reports_and_pdf_include_gpu_cost(tmp_path):
     assert "## 7. GPU Hardware Cost & Latency Comparison" in md_report
     assert pdf_path.exists() and pdf_path.stat().st_size > 10_000
 
+    api_gpu_pdf, seg_pdf = interactive.generate_dual_pdf_reports(
+        tmp_path / "dual_report.pdf",
+        1,
+        query,
+        report,
+        assessment,
+        guidance,
+        eg["monthly_requests"],
+        "2026-12-08 22:30:00",
+    )
+    assert api_gpu_pdf.exists() and api_gpu_pdf.stat().st_size > 10_000
+    assert seg_pdf.exists() and seg_pdf.stat().st_size > 10_000
+    assert seg_pdf.name == "dual_report_segment_breakdown.pdf"
+
 
 def test_live_endpoint_measurement_and_interactive_cli(tmp_path):
     import json
@@ -236,5 +250,7 @@ def test_live_endpoint_measurement_and_interactive_cli(tmp_path):
             "--export-pdf", str(out_pdf),
         ])
         assert out_pdf.exists() and out_pdf.stat().st_size > 10_000
+        seg_out = out_pdf.with_name("live_cli_report_segment_breakdown.pdf")
+        assert seg_out.exists() and seg_out.stat().st_size > 10_000
     finally:
         srv.shutdown()

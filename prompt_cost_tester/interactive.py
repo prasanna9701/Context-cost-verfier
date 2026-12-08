@@ -808,11 +808,12 @@ def format_full_report(
         preview = report.live_metrics["output_preview"].replace("\n", " ").strip()
         lines.append(f"  Live Output Preview   : {textwrap.shorten(preview, width=100, placeholder='...')}")
 
+    out_row_label = "Output (Meas.)" if is_live else "Output (Est.)"
     lines.extend([
         "",
-        "2. SEGMENT TOKEN & COST BREAKDOWN",
+        "2. SEGMENT TOKEN, API & GPU COST BREAKDOWN",
         sep_light,
-        f"  {'Segment':<14} {'Tokens':>7} {'Share %':>8} {'API $/Req':>13} {'GPU ms':>10} {'GPU $/Req':>13} {f'API Mo ({volume:,})':>15}",
+        f"  {'Segment':<14} {'Tok':>5} {'Share':>6} {'API $/Req':>11} {'API Mo':>9} {'GPU ms':>9} {'GPU $/Req':>11} {'GPU Mo':>9}",
         "  " + "-" * 86,
     ])
     for seg, count in report.tokens_by_segment.items():
@@ -822,16 +823,20 @@ def format_full_report(
             gms = report.gpu_ms_by_segment.get(seg, 0.0)
             gcost = report.gpu_cost_by_segment.get(seg, 0.0)
             lines.append(
-                f"  {seg:<14} {count:>7,} {pct:>7.1f}% ${cost:>12.6f} {gms:>9.2f} ${gcost:>12.7f} ${cost * volume:>14.2f}"
+                f"  {seg:<14} {count:>5,} {pct:>5.1f}% ${cost:>10.6f} ${cost * volume:>8.2f} "
+                f"{gms:>8.2f} ${gcost:>10.7f} ${gcost * volume:>8.2f}"
             )
     lines.extend([
         "  " + "-" * 86,
-        f"  {'TOTAL (Input)':<14} {report.total_prompt_tokens:>7,} {'100.0%':>8} "
-        f"${report.input_cost_per_request:>12.6f} {report.estimated_prefill_ms:>9.2f} "
-        f"${report.gpu_input_cost_per_request:>12.7f} ${report.input_cost_per_request * volume:>14.2f}",
-        f"  {'Output (Est.)':<14} {report.expected_output_tokens:>7,} {'-':>8} "
-        f"${report.output_cost_per_request:>12.6f} {report.estimated_decode_ms:>9.1f} "
-        f"${report.gpu_output_cost_per_request:>12.6f} ${report.output_cost_per_request * volume:>14.2f}",
+        f"  {'TOTAL (Input)':<14} {report.total_prompt_tokens:>5,} {'100.0%':>6} "
+        f"${report.input_cost_per_request:>10.6f} ${report.input_cost_per_request * volume:>8.2f} "
+        f"{report.estimated_prefill_ms:>8.2f} ${report.gpu_input_cost_per_request:>10.7f} ${report.gpu_input_cost_per_request * volume:>8.2f}",
+        f"  {out_row_label:<14} {report.expected_output_tokens:>5,} {'-':>6} "
+        f"${report.output_cost_per_request:>10.6f} ${report.output_cost_per_request * volume:>8.2f} "
+        f"{report.estimated_decode_ms:>8.1f} ${report.gpu_output_cost_per_request:>10.6f} ${report.gpu_output_cost_per_request * volume:>8.2f}",
+        f"  {'TOTAL (1-Call)':<14} {'-':>5} {'-':>6} "
+        f"${report.total_cost_per_request:>10.6f} ${report.total_cost_per_request * volume:>8.2f} "
+        f"{report.estimated_gpu_seconds * 1000.0:>8.1f} ${report.gpu_cost_per_request:>10.6f} ${report.gpu_cost_per_request * volume:>8.2f}",
     ])
 
     proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
@@ -1002,11 +1007,14 @@ def format_markdown_report(
         f"- **{'Measured' if is_live else 'Estimated'} GPU Cost / Single Call:** ${report.gpu_cost_per_request:.6f} USD (Prefill: ${report.gpu_input_cost_per_request:.7f}, Decode: ${report.gpu_output_cost_per_request:.6f})",
         f"- **Estimated Resolved GPU Cost / Query:** ${current_gpu_resolved:.6f} USD ({resolved_gpu_sec:.4f} gpu-s; Energy: {report.estimated_energy_j:.1f} J/call)",
         "",
-        "## 2. Segment Token & Cost Breakdown",
-        "",
-        f"| Segment | Tokens | Share % | API $/Req | GPU Time (ms) | GPU $/Req | API Monthly ({volume:,}) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
     ]
+    out_row_label = "Output (Meas.)" if is_live else "Output (Est.)"
+    lines.extend([
+        "## 2. Segment Token, API & GPU Cost Breakdown",
+        "",
+        f"| Segment | Tokens | Share % | API $/Req | API Monthly ({volume:,}) | GPU ms | GPU $/Req | GPU Monthly ({volume:,}) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
     for seg, count in report.tokens_by_segment.items():
         if count > 0:
             pct = report.percentages_by_segment.get(seg, 0.0)
@@ -1014,17 +1022,23 @@ def format_markdown_report(
             gms = report.gpu_ms_by_segment.get(seg, 0.0)
             gcost = report.gpu_cost_by_segment.get(seg, 0.0)
             lines.append(
-                f"| `{seg}` | {count:,} | {pct:.1f}% | ${cost:.6f} | {gms:.2f} | ${gcost:.7f} | ${cost * volume:.2f} |"
+                f"| `{seg}` | {count:,} | {pct:.1f}% | ${cost:.6f} | ${cost * volume:.2f} | "
+                f"{gms:.2f} | ${gcost:.7f} | ${gcost * volume:.2f} |"
             )
     lines.append(
         f"| **TOTAL (Input)** | **{report.total_prompt_tokens:,}** | **100.0%** | "
-        f"**${report.input_cost_per_request:.6f}** | **{report.estimated_prefill_ms:.2f}** | "
-        f"**${report.gpu_input_cost_per_request:.7f}** | **${report.input_cost_per_request * volume:.2f}** |"
+        f"**${report.input_cost_per_request:.6f}** | **${report.input_cost_per_request * volume:.2f}** | "
+        f"**{report.estimated_prefill_ms:.2f}** | **${report.gpu_input_cost_per_request:.7f}** | **${report.gpu_input_cost_per_request * volume:.2f}** |"
     )
     lines.append(
-        f"| Output (Est.) | {report.expected_output_tokens:,} | - | "
-        f"${report.output_cost_per_request:.6f} | {report.estimated_decode_ms:.1f} | "
-        f"${report.gpu_output_cost_per_request:.6f} | ${report.output_cost_per_request * volume:.2f} |"
+        f"| {out_row_label} | {report.expected_output_tokens:,} | - | "
+        f"${report.output_cost_per_request:.6f} | ${report.output_cost_per_request * volume:.2f} | "
+        f"{report.estimated_decode_ms:.1f} | ${report.gpu_output_cost_per_request:.6f} | ${report.gpu_output_cost_per_request * volume:.2f} |"
+    )
+    lines.append(
+        f"| **TOTAL (1-Call)** | - | - | "
+        f"**${report.total_cost_per_request:.6f}** | **${report.total_cost_per_request * volume:.2f}** | "
+        f"**{report.estimated_gpu_seconds * 1000.0:.1f}** | **${report.gpu_cost_per_request:.6f}** | **${report.gpu_cost_per_request * volume:.2f}** |"
     )
 
     lines.extend([
@@ -1120,7 +1134,14 @@ def format_markdown_report(
     return "\n".join(lines) + "\n"
 
 
-def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC", bold_last: bool = False, font_size: float = 8.0) -> None:
+def _style_pdf_table(
+    tbl,
+    header_bg: str = "#1E293B",
+    zebra_bg: str = "#F8FAFC",
+    bold_last: bool = False,
+    bold_rows: Optional[set] = None,
+    font_size: float = 8.0,
+) -> None:
     """Applies consistent typography, padding, and subtle borders to a matplotlib table."""
     tbl.auto_set_font_size(False)
     tbl.set_fontsize(font_size)
@@ -1135,7 +1156,7 @@ def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC",
             cell.get_text().set_color("#FFFFFF")
             cell.get_text().set_fontweight("bold")
         else:
-            is_total = bold_last and r >= max_row - 1
+            is_total = (r in bold_rows) if bold_rows is not None else (bold_last and r >= max_row - 1)
             cell.set_facecolor("#EFF6FF" if is_total else (zebra_bg if r % 2 == 0 else "#FFFFFF"))
             cell.get_text().set_color("#0F172A")
             if is_total:
@@ -1145,7 +1166,7 @@ def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC",
 class _PdfFlow:
     """Tracks vertical cursor across 8.5x11 PDF pages so boxes, tables, and charts never overlap."""
 
-    def __init__(self, run_number: int, model: str, gpu_label: str, volume: int, timestamp: str):
+    def __init__(self, run_number: int, model: str, gpu_label: Optional[str], volume: int, timestamp: str):
         self.run_number = run_number
         self.model = model
         self.gpu_label = gpu_label
@@ -1167,11 +1188,12 @@ class _PdfFlow:
                 facecolor="#0F172A", edgecolor="none", transform=fig.transFigure,
             ))
             fig.text(0.068, 0.943, "PROMPT COST VERIFICATION REPORT", color="#FFFFFF", fontsize=14, fontweight="bold")
-            fig.text(
-                0.068, 0.917,
-                f"Run #{self.run_number}  |  {self.timestamp}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  {self.volume:,} calls/mo",
-                color="#CBD5E1", fontsize=7.8,
+            meta_p1 = (
+                f"Run #{self.run_number}  |  {self.timestamp}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  {self.volume:,} calls/mo"
+                if self.gpu_label
+                else f"Run #{self.run_number}  |  Generated: {self.timestamp}  |  Model: {self.model}  |  Target Volume: {self.volume:,} calls/mo"
             )
+            fig.text(0.068, 0.917, meta_p1, color="#CBD5E1", fontsize=7.8 if self.gpu_label else 8.5)
             self.y = 0.888
         else:
             banner_title = subtitle or f"PROMPT COST VERIFICATION REPORT (Cont. - Run #{self.run_number})"
@@ -1180,11 +1202,12 @@ class _PdfFlow:
                 facecolor="#0F172A", edgecolor="none", transform=fig.transFigure,
             ))
             fig.text(0.068, 0.946, banner_title, color="#FFFFFF", fontsize=12.5, fontweight="bold")
-            fig.text(
-                0.068, 0.925,
-                f"Run #{self.run_number}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  Generated: {self.timestamp}",
-                color="#CBD5E1", fontsize=8.0,
+            meta_p2 = (
+                f"Run #{self.run_number}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  Generated: {self.timestamp}"
+                if self.gpu_label
+                else f"Run #{self.run_number}  |  Model: {self.model}  |  Generated: {self.timestamp}"
             )
+            fig.text(0.068, 0.925, meta_p2, color="#CBD5E1", fontsize=8.0 if self.gpu_label else 8.5)
             self.y = 0.898
 
     def ensure_space(self, needed_h: float, cont_title: Optional[str] = None) -> None:
@@ -1206,34 +1229,8 @@ class _PdfFlow:
             plt.close(fig)
 
 
-def generate_pdf_report(
-    out_path: Path,
-    run_number: int,
-    query: str,
-    report: CostReport,
-    assessment: Dict[str, Any],
-    guidance: Dict[str, Any],
-    volume: int,
-    timestamp: str,
-) -> Path:
-    """Generates a reactive multi-page PDF cost verification & reframing report sized to its content."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
-    current_gpu_resolved = report.gpu_cost_per_request * assessment["retry_multiplier"]
-    resolved_gpu_sec = report.estimated_gpu_seconds * assessment["retry_multiplier"]
-    baseline_out = guidance["reframed_report"].expected_output_tokens
-    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
-    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
-    active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
-    is_complete = assessment["status"] == "COMPLETE"
-    is_live = report.measurement_mode == "live"
-    mode_tag = "LIVE GPU" if is_live else "ESTIMATED"
-    gpu_label = f"{report.gpu_type} (${report.gpu_hourly_cost_usd:.2f}/hr, {mode_tag})"
-
-    flow = _PdfFlow(run_number, report.model, gpu_label, volume, timestamp)
-    flow.new_page()
-
-    # User query card (height scales with wrapped query line count)
+def _draw_pdf_query_card(flow: _PdfFlow, query: str, assessment: Dict[str, Any], is_complete: bool) -> None:
+    """Draws the user query card and completeness status badge."""
     wrapped_query = textwrap.fill(f'"{query}"', width=94)
     q_lines = wrapped_query.count("\n") + 1
     q_box_h = 0.044 + q_lines * 0.0165
@@ -1255,162 +1252,9 @@ def generate_pdf_report(
     flow.fig.text(0.065, flow.y - 0.036, wrapped_query, color="#0F172A", fontsize=9, va="top", linespacing=1.3)
     flow.y = q_bottom - 0.016
 
-    # 1. Executive Summary KPI cards (Row 1: Token & API Pricing, Row 2: GPU Compute Cost)
-    kpi_h = 0.062
-    kpi_gap = 0.010
-    target_gpu_hrs = (resolved_gpu_sec * volume) / 3600.0
-    flow.section_heading("1. EXECUTIVE SUMMARY (API TOKEN & GPU COMPUTE COST)", needed_body_h=2 * kpi_h + kpi_gap)
-    out_kpi_label = "MEASURED OUTPUT" if is_live else "EXPECTED OUTPUT"
-    gpu_time_sub = (
-        f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec (live)"
-        if is_live
-        else f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec"
-    )
-    kpi_rows = [
-        (
-            "#F8FAFC", "#CBD5E1",
-            [
-                ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
-                (out_kpi_label, f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
-                ("SINGLE-CALL API COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
-                ("RESOLVED API COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
-            ],
-        ),
-        (
-            "#F0F9FF", "#7DD3FC",
-            [
-                ("GPU COMPUTE TIME", f"{report.estimated_gpu_seconds:.3f} s", gpu_time_sub),
-                ("SINGLE-CALL GPU COST", f"${report.gpu_cost_per_request:.6f}",
-                 f"{report.gpu_key.upper()} @ ${report.gpu_hourly_cost_usd:.2f}/hr ({mode_tag})"),
-                ("RESOLVED GPU COST", f"${current_gpu_resolved:.6f}",
-                 f"{resolved_gpu_sec:.3f} gpu-s ({assessment['estimated_turns']}t)"),
-                ("GPU ENERGY & HOURS", f"{report.estimated_energy_j:.1f} J",
-                 f"{target_gpu_hrs:.1f} GPU-hrs/mo @ {volume:,}"),
-            ],
-        ),
-    ]
-    card_w = 0.213
-    for row_bg, row_bd, kpis in kpi_rows:
-        kpi_bottom = flow.y - kpi_h
-        for idx, (label, val, sub) in enumerate(kpis):
-            x0 = 0.05 + idx * (card_w + 0.016)
-            flow.fig.add_artist(FancyBboxPatch(
-                (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
-                facecolor=row_bg, edgecolor=row_bd, linewidth=0.8, transform=flow.fig.transFigure,
-            ))
-            flow.fig.text(x0 + 0.011, kpi_bottom + 0.049, label, color="#475569", fontsize=7.0, fontweight="bold")
-            flow.fig.text(x0 + 0.011, kpi_bottom + 0.023, val, color="#0F172A", fontsize=11.8, fontweight="bold")
-            flow.fig.text(x0 + 0.011, kpi_bottom + 0.006, sub, color="#475569", fontsize=7.0)
-        flow.y = kpi_bottom - kpi_gap
-    flow.y -= 0.006
 
-    # 2. Segment Token & Cost Breakdown (height scales with active segments)
-    seg_table_rows = [
-        [
-            seg,
-            f"{count:,}",
-            f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
-            f"${report.cost_by_segment.get(seg, 0.0):.6f}",
-            f"{report.gpu_ms_by_segment.get(seg, 0.0):.2f}ms",
-            f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
-        ]
-        for seg, count in active_segs
-    ]
-    seg_table_rows.append([
-        "TOTAL (Input)",
-        f"{report.total_prompt_tokens:,}",
-        "100.0%",
-        f"${report.input_cost_per_request:.6f}",
-        f"{report.estimated_prefill_ms:.2f}ms",
-        f"${report.input_cost_per_request * volume:.2f}",
-    ])
-    seg_table_rows.append([
-        "Output (Est.)",
-        f"{report.expected_output_tokens:,}",
-        "-",
-        f"${report.output_cost_per_request:.6f}",
-        f"{report.estimated_decode_ms:.0f}ms",
-        f"${report.output_cost_per_request * volume:.2f}",
-    ])
-    seg_h = max(0.19, (len(seg_table_rows) + 1) * 0.025 + 0.018)
-    flow.section_heading("2. SEGMENT TOKEN, API COST & GPU TIME BREAKDOWN", needed_body_h=seg_h)
-    seg_bottom = flow.y - seg_h
-
-    ax_tbl = flow.fig.add_axes([0.05, seg_bottom, 0.525, seg_h])
-    ax_tbl.axis("off")
-    seg_tbl = ax_tbl.table(
-        cellText=seg_table_rows,
-        colLabels=["Segment", "Tokens", "Share", "API / Req", "GPU ms", f"API Mo"],
-        colWidths=[0.24, 0.12, 0.13, 0.19, 0.16, 0.16],
-        loc="upper center",
-        cellLoc="right",
-    )
-    for r in range(len(seg_table_rows) + 1):
-        seg_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(seg_tbl, bold_last=True, font_size=7.4)
-    seg_tbl.scale(1.0, 1.28)
-
-    bar_pad_b = 0.040
-    ax_bar = flow.fig.add_axes([0.665, seg_bottom + bar_pad_b, 0.285, max(0.13, seg_h - bar_pad_b - 0.01)])
-    seg_names = [s for s, _ in reversed(active_segs)]
-    seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
-    seg_counts = [c for _, c in reversed(active_segs)]
-    colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
-    bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
-    ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.42)
-    ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=7.8, color="#334155")
-    ax_bar.tick_params(axis="both", labelsize=7.3, colors="#334155")
-    ax_bar.spines["top"].set_visible(False)
-    ax_bar.spines["right"].set_visible(False)
-    ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
-    for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
-        ax_bar.text(bar.get_width() + max(seg_pcts or [10]) * 0.02, bar.get_y() + bar.get_height() / 2,
-                    f"{cnt} ({pct:.1f}%)", va="center", fontsize=6.8, color="#0F172A")
-    flow.y = seg_bottom - 0.015
-
-    # 3. Monthly Volume Projections (API + GPU)
-    has_retry = assessment["retry_multiplier"] > 1.0
-    proj_headers = ["Monthly Volume", "API Input", "API Output", "API 1-Call"]
-    if has_retry:
-        proj_headers.append(f"API ({assessment['estimated_turns']}t)")
-    proj_headers.extend(["GPU Hours", f"GPU $ ({report.gpu_key.upper()})"])
-    proj_cells = []
-    for label, count, single, resolved in proj_rows:
-        gpu_hrs = (report.estimated_gpu_seconds * assessment["retry_multiplier"] * count) / 3600.0
-        gpu_mo = report.gpu_cost_per_request * assessment["retry_multiplier"] * count
-        row = [
-            label,
-            f"${report.input_cost_per_request * count:,.2f}",
-            f"${report.output_cost_per_request * count:,.2f}",
-            f"${single:,.2f}",
-        ]
-        if has_retry:
-            row.append(f"${resolved:,.2f}")
-        row.extend([f"{gpu_hrs:,.1f}h", f"${gpu_mo:,.2f}"])
-        proj_cells.append(row)
-    proj_h = (len(proj_cells) + 1) * 0.027 + 0.016
-    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS (API & GPU)", needed_body_h=proj_h)
-    proj_bottom = flow.y - proj_h
-    ax_proj = flow.fig.add_axes([0.05, proj_bottom, 0.90, proj_h])
-    ax_proj.axis("off")
-    proj_widths = [0.22, 0.125, 0.125, 0.13, 0.13, 0.135, 0.135] if has_retry else [0.24, 0.15, 0.15, 0.15, 0.155, 0.155]
-    proj_tbl = ax_proj.table(
-        cellText=proj_cells,
-        colLabels=proj_headers,
-        colWidths=proj_widths,
-        loc="upper center",
-        cellLoc="right",
-    )
-    for r in range(len(proj_cells) + 1):
-        proj_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(proj_tbl, font_size=7.8)
-    proj_tbl.scale(1.0, 1.34)
-
-    # ---- Start Optimization & Reframing Page ----
-    opt_title = guidance.get("pdf_opt_title", "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS")
-    flow.new_page(subtitle=opt_title)
-
-    # 4. Query Completeness & Missing Cost Drivers (box expands dynamically with bullet count!)
+def _draw_pdf_section4(flow: _PdfFlow, assessment: Dict[str, Any], opt_title: str) -> None:
+    """Draws Section 4 (Query Completeness & Missing Cost Drivers)."""
     if "checks" in assessment:
         checks = assessment["checks"]
     else:
@@ -1465,14 +1309,22 @@ def generate_pdf_report(
         facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
     ))
     y_drv = drivers_bottom + drivers_box_h - 0.014
-    for idx, bullet in enumerate(wrapped_drivers):
+    for bullet in wrapped_drivers:
         col = "#0F172A" if assessment["cost_drivers"] else "#166534"
         wt = "normal" if assessment["cost_drivers"] else "bold"
         flow.fig.text(0.065, y_drv, bullet, color=col, fontsize=8.2, fontweight=wt, va="top", linespacing=1.28)
         y_drv -= (bullet.count("\n") + 1) * line_step + bullet_gap
     flow.y = drivers_bottom - 0.018
 
-    # 5. Question Reframing & Cost Comparison (callout + table + bar chart sized dynamically)
+
+def _draw_pdf_section5_callout(
+    flow: _PdfFlow,
+    guidance: Dict[str, Any],
+    opt_title: str,
+    comp_h: float,
+    cbar_h: float,
+) -> float:
+    """Draws Section 5 heading and reframed question callout; returns ref_bottom."""
     if "callout_header" in guidance:
         callout_hdr = guidance["callout_header"]
         reframe_label = guidance["callout_sublabel"]
@@ -1491,8 +1343,6 @@ def generate_pdf_report(
     wrapped_reframe = textwrap.fill(callout_body, width=94)
     ref_lines = wrapped_reframe.count("\n") + 1
     ref_box_h = 0.052 + ref_lines * 0.0165
-    comp_h = (len(scenario_rows) + 1) * 0.029 + 0.014
-    cbar_h = max(0.105, len(scenario_rows) * 0.038 + 0.035)
     sec5_h = ref_box_h + 0.014 + comp_h + 0.042 + cbar_h
 
     sec5_heading = guidance.get("section5_title", "5. QUESTION REFRAMING & COST COMPARISON")
@@ -1502,13 +1352,270 @@ def generate_pdf_report(
         (0.05, ref_bottom), 0.90, ref_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
         facecolor="#EFF6FF", edgecolor="#3B82F6", linewidth=0.9, transform=flow.fig.transFigure,
     ))
-    flow.fig.text(
-        0.065, flow.y - 0.016,
-        callout_hdr,
-        color="#1E40AF", fontsize=8.2, fontweight="bold",
-    )
+    flow.fig.text(0.065, flow.y - 0.016, callout_hdr, color="#1E40AF", fontsize=8.2, fontweight="bold")
     flow.fig.text(0.065, flow.y - 0.036, reframe_label, color="#475569", fontsize=7.8, fontweight="bold")
     flow.fig.text(0.065, flow.y - 0.053, wrapped_reframe, color="#0F172A", fontsize=8.5, va="top", linespacing=1.28)
+    return ref_bottom
+
+
+def _draw_pdf_section6(
+    flow: _PdfFlow,
+    report: CostReport,
+    guidance: Dict[str, Any],
+    scenario_rows: List[Dict[str, Any]],
+    active_segs: List[Tuple[str, int]],
+    volume: int,
+    opt_title: str,
+    include_gpu_insights: bool = True,
+) -> None:
+    """Draws Section 6 (Optimization Insights & Context Summary)."""
+    if include_gpu_insights:
+        insight_lines: List[str] = list(report.savings_insights)
+    else:
+        insight_lines = [
+            ins for ins in report.savings_insights
+            if not ins.startswith(("Live GPU run", "Decode dominates GPU compute"))
+        ] or [report.savings_insights[0]]
+
+    best_row = scenario_rows[-1]
+    if include_gpu_insights and (best_row["monthly_saved"] > 0 or best_row["monthly_gpu_saved"] > 0):
+        insight_lines.append(
+            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo API (-{best_row['saved_pct']:.1f}%) "
+            f"and ${best_row['monthly_gpu_saved']:,.2f}/mo GPU (-{best_row['gpu_saved_pct']:.1f}%) at {volume:,} queries/month."
+        )
+    elif not include_gpu_insights and best_row["monthly_saved"] > 0:
+        insight_lines.append(
+            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
+            f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
+        )
+    context_desc = guidance.get("context_summary", f"{len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG")
+    insight_lines.append(
+        f"Evaluated Context: {context_desc}; active segments: {', '.join(s for s, _ in active_segs)}."
+    )
+    wrapped_insights = [textwrap.fill(f"• {ins}", width=102) for ins in insight_lines]
+    ins_text_h = sum((w.count("\n") + 1) * 0.016 + 0.008 for w in wrapped_insights)
+    ins_box_h = 0.020 + ins_text_h
+
+    flow.section_heading("6. OPTIMIZATION INSIGHTS & CONTEXT SUMMARY", needed_body_h=ins_box_h, cont_title=opt_title)
+    ins_bottom = flow.y - ins_box_h
+    flow.fig.add_artist(FancyBboxPatch(
+        (0.05, ins_bottom), 0.90, ins_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
+        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+    ))
+    y_ins = ins_bottom + ins_box_h - 0.013
+    for w_ins in wrapped_insights:
+        flow.fig.text(0.065, y_ins, w_ins, color="#0F172A", fontsize=8.0, va="top", linespacing=1.26)
+        y_ins -= (w_ins.count("\n") + 1) * 0.016 + 0.008
+    flow.y = ins_bottom - 0.018
+
+
+def segment_breakdown_pdf_path(api_gpu_pdf_path: Path) -> Path:
+    """Derives the companion Segment Token & Cost Breakdown PDF path from the API+GPU PDF path."""
+    return api_gpu_pdf_path.with_name(f"{api_gpu_pdf_path.stem}_segment_breakdown{api_gpu_pdf_path.suffix}")
+
+
+def generate_pdf_report(
+    out_path: Path,
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> Path:
+    """Generates PDF 1: API Token & GPU Compute Cost Verification Report."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    current_gpu_resolved = report.gpu_cost_per_request * assessment["retry_multiplier"]
+    resolved_gpu_sec = report.estimated_gpu_seconds * assessment["retry_multiplier"]
+    baseline_out = guidance["reframed_report"].expected_output_tokens
+    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
+    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+    active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
+    is_complete = assessment["status"] == "COMPLETE"
+    is_live = report.measurement_mode == "live"
+    mode_tag = "LIVE GPU" if is_live else "ESTIMATED"
+    gpu_label = f"{report.gpu_type} (${report.gpu_hourly_cost_usd:.2f}/hr, {mode_tag})"
+
+    flow = _PdfFlow(run_number, report.model, gpu_label, volume, timestamp)
+    flow.new_page()
+    _draw_pdf_query_card(flow, query, assessment, is_complete)
+
+    # 1. Executive Summary KPI cards (Row 1: API Token Pricing, Row 2: GPU Compute Cost)
+    kpi_h = 0.060
+    kpi_gap = 0.010
+    target_gpu_hrs = (resolved_gpu_sec * volume) / 3600.0
+    flow.section_heading("1. EXECUTIVE SUMMARY (API TOKEN & GPU COMPUTE COST)", needed_body_h=2 * kpi_h + kpi_gap)
+    out_kpi_label = "MEASURED OUTPUT" if is_live else "EXPECTED OUTPUT"
+    gpu_time_sub = (
+        f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec (live)"
+        if is_live
+        else f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec"
+    )
+    kpi_rows = [
+        (
+            "#F8FAFC", "#CBD5E1",
+            [
+                ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
+                (out_kpi_label, f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
+                ("SINGLE-CALL API COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
+                ("RESOLVED API COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+            ],
+        ),
+        (
+            "#F0F9FF", "#7DD3FC",
+            [
+                ("GPU COMPUTE TIME", f"{report.estimated_gpu_seconds:.3f} s", gpu_time_sub),
+                ("SINGLE-CALL GPU COST", f"${report.gpu_cost_per_request:.6f}",
+                 f"{report.gpu_key.upper()} @ ${report.gpu_hourly_cost_usd:.2f}/hr ({mode_tag})"),
+                ("RESOLVED GPU COST", f"${current_gpu_resolved:.6f}",
+                 f"{resolved_gpu_sec:.3f} gpu-s ({assessment['estimated_turns']}t)"),
+                ("GPU ENERGY & HOURS", f"{report.estimated_energy_j:.1f} J",
+                 f"{target_gpu_hrs:.1f} GPU-hrs/mo @ {volume:,}"),
+            ],
+        ),
+    ]
+    card_w = 0.213
+    for row_bg, row_bd, kpis in kpi_rows:
+        kpi_bottom = flow.y - kpi_h
+        for idx, (label, val, sub) in enumerate(kpis):
+            x0 = 0.05 + idx * (card_w + 0.016)
+            flow.fig.add_artist(FancyBboxPatch(
+                (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
+                facecolor=row_bg, edgecolor=row_bd, linewidth=0.8, transform=flow.fig.transFigure,
+            ))
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.047, label, color="#475569", fontsize=7.0, fontweight="bold")
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.022, val, color="#0F172A", fontsize=11.6, fontweight="bold")
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.005, sub, color="#475569", fontsize=7.0)
+        flow.y = kpi_bottom - kpi_gap
+    flow.y -= 0.004
+
+    # 2. API vs GPU Cost & Latency Split (compact 3-row summary + stacked split chart so Section 3 fits Page 1)
+    out_row_label = "Output (Meas.)" if is_live else "Output (Est.)"
+    split_rows = [
+        [
+            "Input (Prefill)",
+            f"{report.total_prompt_tokens:,}",
+            f"${report.input_cost_per_request:.6f}",
+            f"${report.input_cost_per_request * volume:.2f}",
+            f"{report.estimated_prefill_ms:.1f}ms",
+            f"${report.gpu_input_cost_per_request:.7f}",
+            f"${report.gpu_input_cost_per_request * volume:.2f}",
+        ],
+        [
+            out_row_label,
+            f"{report.expected_output_tokens:,}",
+            f"${report.output_cost_per_request:.6f}",
+            f"${report.output_cost_per_request * volume:.2f}",
+            f"{report.estimated_decode_ms:.0f}ms",
+            f"${report.gpu_output_cost_per_request:.6f}",
+            f"${report.gpu_output_cost_per_request * volume:.2f}",
+        ],
+        [
+            "TOTAL (1-Call)",
+            "-",
+            f"${report.total_cost_per_request:.6f}",
+            f"${report.total_cost_per_request * volume:.2f}",
+            f"{report.estimated_gpu_seconds * 1000.0:.0f}ms",
+            f"${report.gpu_cost_per_request:.6f}",
+            f"${report.gpu_cost_per_request * volume:.2f}",
+        ],
+    ]
+    split_tbl_h = 0.115
+    split_chart_h = 0.120
+    flow.section_heading("2. API vs GPU COST & LATENCY SPLIT (1-CALL)", needed_body_h=split_tbl_h + 0.010 + split_chart_h)
+    split_tbl_bottom = flow.y - split_tbl_h
+
+    ax_tbl = flow.fig.add_axes([0.05, split_tbl_bottom, 0.90, split_tbl_h])
+    ax_tbl.axis("off")
+    seg_tbl = ax_tbl.table(
+        cellText=split_rows,
+        colLabels=["Phase", "Tokens", "API / Req", "API Mo", "GPU ms", "GPU / Req", "GPU Mo"],
+        colWidths=[0.18, 0.09, 0.14, 0.12, 0.13, 0.18, 0.16],
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(split_rows) + 1):
+        seg_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(seg_tbl, bold_rows={3}, font_size=7.6)
+    seg_tbl.scale(1.0, 1.32)
+
+    chart_bottom = split_tbl_bottom - 0.008 - split_chart_h
+    ax_split = flow.fig.add_axes([0.16, chart_bottom + 0.032, 0.78, split_chart_h - 0.038])
+    api_in_mo = report.input_cost_per_request * volume
+    api_out_mo = report.output_cost_per_request * volume
+    gpu_in_mo = report.gpu_input_cost_per_request * volume
+    gpu_out_mo = report.gpu_output_cost_per_request * volume
+    split_labels = ["API Tokens", f"GPU ({report.gpu_key.upper()})"]
+    in_vals = [api_in_mo, gpu_in_mo]
+    out_vals = [api_out_mo, gpu_out_mo]
+    max_split = max((api_in_mo + api_out_mo), (gpu_in_mo + gpu_out_mo), 0.1)
+    ax_split.barh(split_labels, in_vals, color="#2563EB", height=0.52, label="Input / Prefill")
+    ax_split.barh(split_labels, out_vals, left=in_vals, color="#0284C7", alpha=0.65, height=0.52, label="Output / Decode")
+    ax_split.set_xlim(0, max_split * 1.42)
+    ax_split.set_xlabel(f"1-Call Monthly Cost Split at {volume:,}/mo (USD)", fontsize=7.6, color="#334155")
+    ax_split.tick_params(axis="both", labelsize=7.4, colors="#334155")
+    ax_split.spines["top"].set_visible(False)
+    ax_split.spines["right"].set_visible(False)
+    ax_split.grid(axis="x", linestyle="--", alpha=0.35)
+    ax_split.legend(loc="lower right", fontsize=7.0, frameon=False)
+    for y_i, (iv, ov) in enumerate(zip(in_vals, out_vals)):
+        tot = iv + ov
+        out_share = (ov / tot * 100.0) if tot > 0 else 0.0
+        ax_split.text(tot + max_split * 0.02, y_i, f"${tot:.2f}/mo ({out_share:.0f}% output/decode)",
+                      va="center", fontsize=7.2, fontweight="bold", color="#0F172A")
+    flow.y = chart_bottom - 0.012
+
+    # 3. Monthly Volume Projections (API + GPU)
+    has_retry = assessment["retry_multiplier"] > 1.0
+    proj_headers = ["Monthly Volume", "API Input", "API Output", "API 1-Call"]
+    if has_retry:
+        proj_headers.append(f"API ({assessment['estimated_turns']}t)")
+    proj_headers.extend(["GPU Hours", f"GPU $ ({report.gpu_key.upper()})"])
+    proj_cells = []
+    for label, count, single, resolved in proj_rows:
+        gpu_hrs = (report.estimated_gpu_seconds * assessment["retry_multiplier"] * count) / 3600.0
+        gpu_mo = report.gpu_cost_per_request * assessment["retry_multiplier"] * count
+        row = [
+            label,
+            f"${report.input_cost_per_request * count:,.2f}",
+            f"${report.output_cost_per_request * count:,.2f}",
+            f"${single:,.2f}",
+        ]
+        if has_retry:
+            row.append(f"${resolved:,.2f}")
+        row.extend([f"{gpu_hrs:,.1f}h", f"${gpu_mo:,.2f}"])
+        proj_cells.append(row)
+    proj_h = (len(proj_cells) + 1) * 0.026 + 0.014
+    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS (API & GPU)", needed_body_h=proj_h)
+    proj_bottom = flow.y - proj_h
+    ax_proj = flow.fig.add_axes([0.05, proj_bottom, 0.90, proj_h])
+    ax_proj.axis("off")
+    proj_widths = [0.22, 0.125, 0.125, 0.13, 0.13, 0.135, 0.135] if has_retry else [0.24, 0.15, 0.15, 0.15, 0.155, 0.155]
+    proj_tbl = ax_proj.table(
+        cellText=proj_cells,
+        colLabels=proj_headers,
+        colWidths=proj_widths,
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(proj_cells) + 1):
+        proj_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(proj_tbl, font_size=7.7)
+    proj_tbl.scale(1.0, 1.32)
+    flow.y = proj_bottom - 0.016
+
+    # ---- Page 2: Optimization & Reframing ----
+    opt_title = guidance.get("pdf_opt_title", "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS")
+    if len(flow.pages) == 1:
+        flow.new_page(subtitle=opt_title)
+
+    _draw_pdf_section4(flow, assessment, opt_title)
+
+    comp_h = (len(scenario_rows) + 1) * 0.029 + 0.014
+    cbar_h = max(0.105, len(scenario_rows) * 0.038 + 0.035)
+    ref_bottom = _draw_pdf_section5_callout(flow, guidance, opt_title, comp_h, cbar_h)
 
     comp_bottom = ref_bottom - 0.014 - comp_h
     ax_comp = flow.fig.add_axes([0.05, comp_bottom, 0.90, comp_h])
@@ -1518,8 +1625,11 @@ def generate_pdf_report(
             r["label"],
             f"{r['in_tok']:,}/{r['out_tok']:,}",
             str(r["turns"]),
+            f"${r['resolved_cost']:.6f}",
             f"${r['monthly_cost']:.2f}",
+            f"-{r['saved_pct']:.1f}%" if r["saved_pct"] > 0 else "-",
             f"{r['resolved_gpu_sec']:.2f}s",
+            f"${r['resolved_gpu_cost']:.6f}",
             f"${r['monthly_gpu_cost']:.2f}",
             f"-{r['gpu_saved_pct']:.1f}%" if r["gpu_saved_pct"] > 0 else "-",
         ]
@@ -1527,14 +1637,14 @@ def generate_pdf_report(
     ]
     comp_tbl = ax_comp.table(
         cellText=comp_cells,
-        colLabels=["Scenario", "In/Out", "Turns", f"API Mo", "GPU-s/Q", f"GPU Mo", "GPU Sav"],
-        colWidths=[0.29, 0.12, 0.07, 0.13, 0.12, 0.14, 0.13],
+        colLabels=["Scenario", "In/Out", "T", "API / Q", "API Mo", "API Sav", "GPU-s", "GPU / Q", "GPU Mo", "GPU Sav"],
+        colWidths=[0.22, 0.09, 0.035, 0.105, 0.085, 0.085, 0.075, 0.105, 0.095, 0.105],
         loc="upper center",
         cellLoc="right",
     )
     for r in range(len(comp_cells) + 1):
         comp_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(comp_tbl, font_size=7.7)
+    _style_pdf_table(comp_tbl, font_size=7.0)
     comp_tbl.scale(1.0, 1.42)
 
     cbar_bottom = comp_bottom - 0.018 - cbar_h
@@ -1567,34 +1677,7 @@ def generate_pdf_report(
                      f"${cost:.2f}/mo", va="center", fontsize=6.8, color="#475569")
     flow.y = cbar_bottom - 0.015
 
-    # 6. Optimization Insights & Context Summary
-    insight_lines: List[str] = list(report.savings_insights)
-    best_row = scenario_rows[-1]
-    if best_row["monthly_saved"] > 0 or best_row["monthly_gpu_saved"] > 0:
-        insight_lines.append(
-            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo API (-{best_row['saved_pct']:.1f}%) "
-            f"and ${best_row['monthly_gpu_saved']:,.2f}/mo GPU (-{best_row['gpu_saved_pct']:.1f}%) at {volume:,} queries/month."
-        )
-    context_desc = guidance.get("context_summary", f"{len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG")
-    insight_lines.append(
-        f"Evaluated Context: {context_desc}; "
-        f"active segments: {', '.join(s for s, _ in active_segs)}."
-    )
-    wrapped_insights = [textwrap.fill(f"• {ins}", width=102) for ins in insight_lines]
-    ins_text_h = sum((w.count("\n") + 1) * 0.016 + 0.008 for w in wrapped_insights)
-    ins_box_h = 0.020 + ins_text_h
-
-    flow.section_heading("6. OPTIMIZATION INSIGHTS & CONTEXT SUMMARY", needed_body_h=ins_box_h, cont_title=opt_title)
-    ins_bottom = flow.y - ins_box_h
-    flow.fig.add_artist(FancyBboxPatch(
-        (0.05, ins_bottom), 0.90, ins_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
-        facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
-    ))
-    y_ins = ins_bottom + ins_box_h - 0.013
-    for w_ins in wrapped_insights:
-        flow.fig.text(0.065, y_ins, w_ins, color="#0F172A", fontsize=8.0, va="top", linespacing=1.26)
-        y_ins -= (w_ins.count("\n") + 1) * 0.016 + 0.008
-    flow.y = ins_bottom - 0.018
+    _draw_pdf_section6(flow, report, guidance, scenario_rows, active_segs, volume, opt_title, include_gpu_insights=True)
 
     # 7. GPU Hardware Cost & Latency Comparison
     if report.gpu_cost_comparison:
@@ -1665,6 +1748,253 @@ def generate_pdf_report(
         flow.finalize(pdf)
 
     return out_path
+
+
+def generate_segment_breakdown_pdf_report(
+    out_path: Path,
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+) -> Path:
+    """Generates PDF 2: Classic Segment Token & Cost Breakdown Report."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    baseline_out = guidance["reframed_report"].expected_output_tokens
+    proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
+    scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
+    active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
+    is_complete = assessment["status"] == "COMPLETE"
+    is_live = report.measurement_mode == "live"
+
+    flow = _PdfFlow(run_number, report.model, None, volume, timestamp)
+    flow.new_page()
+    _draw_pdf_query_card(flow, query, assessment, is_complete)
+
+    # 1. Executive Summary KPI cards
+    kpi_h = 0.072
+    flow.section_heading("1. EXECUTIVE SUMMARY", needed_body_h=kpi_h)
+    kpis = [
+        ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
+        ("MEASURED OUTPUT" if is_live else "EXPECTED OUTPUT", f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
+        ("SINGLE-CALL COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
+        ("RESOLVED COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+    ]
+    card_w = 0.213
+    kpi_bottom = flow.y - kpi_h
+    for idx, (label, val, sub) in enumerate(kpis):
+        x0 = 0.05 + idx * (card_w + 0.016)
+        flow.fig.add_artist(FancyBboxPatch(
+            (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
+            facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
+        ))
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.057, label, color="#64748B", fontsize=7.5, fontweight="bold")
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.028, val, color="#0F172A", fontsize=12.5, fontweight="bold")
+        flow.fig.text(x0 + 0.012, kpi_bottom + 0.008, sub, color="#475569", fontsize=7.5)
+    flow.y = kpi_bottom - 0.018
+
+    # 2. Segment Token & Cost Breakdown (exact classic side-by-side layout)
+    seg_table_rows = [
+        [
+            seg,
+            f"{count:,}",
+            f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
+            f"${report.cost_by_segment.get(seg, 0.0):.6f}",
+            f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
+        ]
+        for seg, count in active_segs
+    ]
+    seg_table_rows.append([
+        "TOTAL (Input)",
+        f"{report.total_prompt_tokens:,}",
+        "100.0%",
+        f"${report.input_cost_per_request:.6f}",
+        f"${report.input_cost_per_request * volume:.2f}",
+    ])
+    seg_table_rows.append([
+        "Output (Meas.)" if is_live else "Output (Est.)",
+        f"{report.expected_output_tokens:,}",
+        "-",
+        f"${report.output_cost_per_request:.6f}",
+        f"${report.output_cost_per_request * volume:.2f}",
+    ])
+    seg_h = max(0.20, (len(seg_table_rows) + 1) * 0.027 + 0.02)
+    flow.section_heading("2. SEGMENT TOKEN & COST BREAKDOWN", needed_body_h=seg_h)
+    seg_bottom = flow.y - seg_h
+
+    ax_tbl = flow.fig.add_axes([0.05, seg_bottom, 0.475, seg_h])
+    ax_tbl.axis("off")
+    seg_tbl = ax_tbl.table(
+        cellText=seg_table_rows,
+        colLabels=["Segment", "Tokens", "Share %", "Cost / Req", f"Mo ({volume:,})"],
+        colWidths=[0.28, 0.14, 0.16, 0.22, 0.20],
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(seg_table_rows) + 1):
+        seg_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(seg_tbl, bold_last=True, font_size=7.8)
+    seg_tbl.scale(1.0, 1.32)
+
+    bar_pad_b = 0.042
+    ax_bar = flow.fig.add_axes([0.645, seg_bottom + bar_pad_b, 0.305, max(0.14, seg_h - bar_pad_b - 0.01)])
+    seg_names = [s for s, _ in reversed(active_segs)]
+    seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
+    seg_counts = [c for _, c in reversed(active_segs)]
+    colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
+    bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
+    ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.40)
+    ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=8, color="#334155")
+    ax_bar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    ax_bar.spines["top"].set_visible(False)
+    ax_bar.spines["right"].set_visible(False)
+    ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
+    for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
+        ax_bar.text(bar.get_width() + max(seg_pcts or [10]) * 0.02, bar.get_y() + bar.get_height() / 2,
+                    f"{cnt} ({pct:.1f}%)", va="center", fontsize=7, color="#0F172A")
+    flow.y = seg_bottom - 0.018
+
+    # 3. Monthly Volume Projections
+    has_retry = assessment["retry_multiplier"] > 1.0
+    proj_headers = ["Monthly Volume", "Input Cost", "Output Cost", "Single-Call Total"]
+    if has_retry:
+        proj_headers.append(f"Resolved (~{assessment['estimated_turns']} turns)")
+    proj_cells = []
+    for label, count, single, resolved in proj_rows:
+        row = [
+            label,
+            f"${report.input_cost_per_request * count:,.2f}",
+            f"${report.output_cost_per_request * count:,.2f}",
+            f"${single:,.2f}",
+        ]
+        if has_retry:
+            row.append(f"${resolved:,.2f}")
+        proj_cells.append(row)
+    proj_h = (len(proj_cells) + 1) * 0.029 + 0.02
+    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS", needed_body_h=proj_h)
+    proj_bottom = flow.y - proj_h
+    ax_proj = flow.fig.add_axes([0.05, proj_bottom, 0.90, proj_h])
+    ax_proj.axis("off")
+    proj_widths = [0.24, 0.18, 0.18, 0.20, 0.20] if has_retry else [0.28, 0.24, 0.24, 0.24]
+    proj_tbl = ax_proj.table(
+        cellText=proj_cells,
+        colLabels=proj_headers,
+        colWidths=proj_widths,
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(proj_cells) + 1):
+        proj_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(proj_tbl, font_size=8.2)
+    proj_tbl.scale(1.0, 1.42)
+
+    # ---- Page 2: Optimization & Reframing ----
+    opt_title = guidance.get("pdf_opt_title", "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS")
+    flow.new_page(subtitle=opt_title)
+    _draw_pdf_section4(flow, assessment, opt_title)
+
+    comp_h = (len(scenario_rows) + 1) * 0.029 + 0.014
+    cbar_h = max(0.105, len(scenario_rows) * 0.038 + 0.035)
+    ref_bottom = _draw_pdf_section5_callout(flow, guidance, opt_title, comp_h, cbar_h)
+
+    comp_bottom = ref_bottom - 0.014 - comp_h
+    ax_comp = flow.fig.add_axes([0.05, comp_bottom, 0.90, comp_h])
+    ax_comp.axis("off")
+    comp_cells = [
+        [
+            r["label"],
+            f"{r['in_tok']:,}",
+            f"{r['out_tok']:,}",
+            str(r["turns"]),
+            f"${r['resolved_cost']:.6f}",
+            f"${r['monthly_cost']:.2f}",
+            f"-{r['saved_pct']:.1f}% (${r['monthly_saved']:,.2f})" if r["saved_pct"] > 0 else "-",
+        ]
+        for r in scenario_rows
+    ]
+    comp_tbl = ax_comp.table(
+        cellText=comp_cells,
+        colLabels=["Scenario", "In Tok", "Out Tok", "Turns", "Resolved / Q", f"Mo ({volume:,})", "Savings"],
+        colWidths=[0.27, 0.09, 0.09, 0.07, 0.14, 0.13, 0.21],
+        loc="upper center",
+        cellLoc="right",
+    )
+    for r in range(len(comp_cells) + 1):
+        comp_tbl[(r, 0)].get_text().set_ha("left")
+    _style_pdf_table(comp_tbl, font_size=7.8)
+    comp_tbl.scale(1.0, 1.42)
+
+    cbar_bottom = comp_bottom - 0.018 - cbar_h
+    ax_cbar = flow.fig.add_axes([0.27, cbar_bottom + 0.025, 0.64, max(0.08, cbar_h - 0.03)])
+    rev_rows = list(reversed(scenario_rows))
+    c_labels = [r["label"] for r in rev_rows]
+    c_costs = [r["monthly_cost"] for r in rev_rows]
+    c_saves = [r["saved_pct"] for r in rev_rows]
+    c_colors = []
+    for idx, r in enumerate(rev_rows):
+        if r["saved_pct"] == 0:
+            c_colors.append("#DC2626" if not is_complete else "#64748B")
+        elif idx == 0:
+            c_colors.append("#16A34A")
+        else:
+            c_colors.append("#2563EB")
+    cbars = ax_cbar.barh(c_labels, c_costs, color=c_colors, height=0.55)
+    ax_cbar.set_xlim(0, max(c_costs or [1.0]) * 1.38)
+    ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=8, color="#334155")
+    ax_cbar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    ax_cbar.spines["top"].set_visible(False)
+    ax_cbar.spines["right"].set_visible(False)
+    ax_cbar.grid(axis="x", linestyle="--", alpha=0.35)
+    for bar, cost, sav in zip(cbars, c_costs, c_saves):
+        lbl_txt = f"${cost:.2f}/mo" + (f" (-{sav:.1f}%)" if sav > 0 else "")
+        ax_cbar.text(bar.get_width() + max(c_costs or [1.0]) * 0.02, bar.get_y() + bar.get_height() / 2,
+                     lbl_txt, va="center", fontsize=7.5, fontweight="bold", color="#0F172A")
+    flow.y = cbar_bottom - 0.015
+
+    _draw_pdf_section6(flow, report, guidance, scenario_rows, active_segs, volume, opt_title, include_gpu_insights=False)
+
+    with plt.rc_context({"text.parse_math": False}), PdfPages(out_path) as pdf:
+        flow.finalize(pdf)
+
+    return out_path
+
+
+def generate_dual_pdf_reports(
+    out_path: Path,
+    run_number: int,
+    query: str,
+    report: CostReport,
+    assessment: Dict[str, Any],
+    guidance: Dict[str, Any],
+    volume: int,
+    timestamp: str,
+    segment_out_path: Optional[Path] = None,
+) -> Tuple[Path, Path]:
+    """Generates both separate PDFs: (1) API & GPU report and (2) Segment Token & Cost Breakdown report."""
+    api_gpu_pdf = generate_pdf_report(
+        out_path=out_path,
+        run_number=run_number,
+        query=query,
+        report=report,
+        assessment=assessment,
+        guidance=guidance,
+        volume=volume,
+        timestamp=timestamp,
+    )
+    seg_pdf = generate_segment_breakdown_pdf_report(
+        out_path=segment_out_path or segment_breakdown_pdf_path(out_path),
+        run_number=run_number,
+        query=query,
+        report=report,
+        assessment=assessment,
+        guidance=guidance,
+        volume=volume,
+        timestamp=timestamp,
+    )
+    return api_gpu_pdf, seg_pdf
 
 
 def parse_history_input(raw: str) -> List[Dict[str, str]]:
@@ -1801,11 +2131,11 @@ def download_pdf_report(
     guidance: Dict[str, Any],
     volume: int,
     timestamp: str,
-) -> Path:
-    """Saves the PDF report directly into the user's Downloads folder (falling back locally if restricted)."""
+) -> Tuple[Path, Path]:
+    """Saves both PDFs (API+GPU report & Segment Token+Cost Breakdown) into Downloads (or reports/ fallback)."""
     downloads_dir = Path.home() / "Downloads"
     try:
-        return generate_pdf_report(
+        return generate_dual_pdf_reports(
             out_path=downloads_dir / filename,
             run_number=run_number,
             query=query,
@@ -1817,7 +2147,7 @@ def download_pdf_report(
         )
     except OSError:
         fallback_dir = Path(__file__).resolve().parent / "reports"
-        saved = generate_pdf_report(
+        saved_pair = generate_dual_pdf_reports(
             out_path=fallback_dir / filename,
             run_number=run_number,
             query=query,
@@ -1827,18 +2157,19 @@ def download_pdf_report(
             volume=volume,
             timestamp=timestamp,
         )
-        print(f"   (Note: '{downloads_dir}' is not writable here; saved to '{saved}' instead.)")
-        return saved
+        print(f"   (Note: '{downloads_dir}' is not writable here; saved to '{fallback_dir}' instead.)")
+        return saved_pair
 
 
 def export_report(session_history: List[Dict[str, Any]]) -> None:
-    """Downloads the PDF (and optional Markdown) report for a run in session history."""
-    item = _select_history_run(session_history, "Enter Run # to download PDF & Markdown report")
+    """Downloads both PDFs (and Markdown) for a run in session history."""
+    item = _select_history_run(session_history, "Enter Run # to download PDFs & Markdown report")
     if not item:
         return
     saved_pdf = item.get("pdf_path")
-    if not saved_pdf or not Path(saved_pdf).exists():
-        saved_pdf = download_pdf_report(
+    saved_seg_pdf = item.get("segment_pdf_path")
+    if not saved_pdf or not Path(saved_pdf).exists() or not saved_seg_pdf or not Path(saved_seg_pdf).exists():
+        saved_pdf, saved_seg_pdf = download_pdf_report(
             filename=item["pdf_filename"],
             run_number=item["run"],
             query=item["full_query"],
@@ -1849,12 +2180,14 @@ def export_report(session_history: List[Dict[str, Any]]) -> None:
             timestamp=item["timestamp"],
         )
         item["pdf_path"] = saved_pdf
+        item["segment_pdf_path"] = saved_seg_pdf
     reports_dir = Path(__file__).resolve().parent / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     md_path = reports_dir / f"prompt_cost_report_run_{item['run']}.md"
     md_path.write_text(item["markdown_report"], encoding="utf-8")
-    print(f"\n[PDF Report     : {saved_pdf}]")
-    print(f"[Markdown Report: {md_path}]\n")
+    print(f"\n[API & GPU PDF       : {saved_pdf}]")
+    print(f"[Segment Breakdown PDF: {saved_seg_pdf}]")
+    print(f"[Markdown Report      : {md_path}]\n")
 
 
 def _select_kestrel_task(tasks: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1946,6 +2279,7 @@ def _execute_example_run(
     task_override: Optional[str] = None,
     query_override: Optional[str] = None,
     export_pdf_path: Optional[Path] = None,
+    export_segment_pdf_path: Optional[Path] = None,
     ask_download: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Executes one verification run (estimated or live on Kaggle/vLLM), prints report, and saves history."""
@@ -2088,7 +2422,7 @@ def _execute_example_run(
     now = datetime.now()
     timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
     file_ts = now.strftime("%Y%m%d_%H%M%S")
-    pdf_filename = f"prompt_cost_report_run_{run_number}_{file_ts}.pdf"
+    pdf_filename = f"prompt_cost_api_gpu_run_{run_number}_{file_ts}.pdf"
 
     full_report = format_full_report(
         run_number=run_number,
@@ -2112,8 +2446,9 @@ def _execute_example_run(
     print(full_report)
 
     pdf_path: Optional[Path] = None
+    segment_pdf_path: Optional[Path] = None
     if export_pdf_path is not None:
-        pdf_path = generate_pdf_report(
+        pdf_path, segment_pdf_path = generate_dual_pdf_reports(
             out_path=export_pdf_path,
             run_number=run_number,
             query=query,
@@ -2122,16 +2457,18 @@ def _execute_example_run(
             guidance=guidance,
             volume=volume,
             timestamp=timestamp,
+            segment_out_path=export_segment_pdf_path,
         )
-        print(f"[Saved PDF Report to: {pdf_path}]")
+        print(f"[Saved API & GPU PDF        : {pdf_path}]")
+        print(f"[Saved Segment Breakdown PDF: {segment_pdf_path}]")
     elif ask_download:
         try:
-            dl_choice = input("\nDo you want to download the report? (y/n): ").strip().lower()
+            dl_choice = input("\nDo you want to download both PDF reports? (y/n): ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             dl_choice = "n"
 
         if dl_choice in ("y", "yes"):
-            pdf_path = download_pdf_report(
+            pdf_path, segment_pdf_path = download_pdf_report(
                 filename=pdf_filename,
                 run_number=run_number,
                 query=query,
@@ -2141,7 +2478,8 @@ def _execute_example_run(
                 volume=volume,
                 timestamp=timestamp,
             )
-            print(f"[Downloaded PDF Report to: {pdf_path}]")
+            print(f"[Downloaded API & GPU PDF        : {pdf_path}]")
+            print(f"[Downloaded Segment Breakdown PDF: {segment_pdf_path}]")
 
     run_record = {
         "run": run_number,
@@ -2162,6 +2500,7 @@ def _execute_example_run(
         "markdown_report": markdown_report,
         "pdf_filename": pdf_filename,
         "pdf_path": pdf_path,
+        "segment_pdf_path": segment_pdf_path,
     }
     session_history.append(run_record)
     print(f"\n[Saved to session history as Run #{run_record['run']}]")
@@ -2180,7 +2519,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="Run a specific preloaded example non-interactively and exit")
     parser.add_argument("--task", help="Kestrel task ID when using --example 2 (e.g. qa-01)")
     parser.add_argument("--query", help="Prompt query to test non-interactively")
-    parser.add_argument("--export-pdf", type=Path, help="Save PDF report directly to this path")
+    parser.add_argument("--export-pdf", type=Path, help="Save API & GPU PDF report to this path (also writes *_segment_breakdown.pdf)")
+    parser.add_argument("--export-segment-pdf", type=Path, help="Optional custom path for the Segment Token & Cost Breakdown PDF")
     return parser.parse_args(argv)
 
 
@@ -2199,9 +2539,10 @@ def main(argv: Optional[List[str]] = None):
             max_tokens=args.max_tokens,
         )
 
-    if args.example or args.query or args.export_pdf:
+    if args.example or args.query or args.export_pdf or args.export_segment_pdf:
         key = args.example or "1"
         preloaded = PRELOADED_EXAMPLES[key]
+        out_main = args.export_pdf or (Path(__file__).resolve().parent / "reports" / "prompt_cost_api_gpu.pdf")
         _execute_example_run(
             verifier=verifier,
             preloaded=preloaded,
@@ -2209,7 +2550,8 @@ def main(argv: Optional[List[str]] = None):
             live_config=live_config,
             task_override=args.task,
             query_override=args.query if args.query is not None else "",
-            export_pdf_path=args.export_pdf,
+            export_pdf_path=out_main if (args.export_pdf or args.export_segment_pdf) else None,
+            export_segment_pdf_path=args.export_segment_pdf,
             ask_download=False,
         )
         return
