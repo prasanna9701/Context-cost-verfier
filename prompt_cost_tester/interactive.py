@@ -15,6 +15,7 @@ import tempfile
 import textwrap
 from typing import Any, Dict, List, Optional, Tuple
 from ccv import PromptCostVerifier, PRICING_CATALOG, CostReport
+from ccv.tasks import load_tasks
 
 if "MPLCONFIGDIR" not in os.environ:
     _mpl_default = Path.home() / ".matplotlib"
@@ -59,6 +60,31 @@ _KB_TEXT = "Product Return Policy Knowledge Base:\n" + "\n".join(
     f"{i}. {p['name']}: {p['policy']}" for i, p in enumerate(PRODUCT_CATALOG, 1)
 )
 
+BENCHMARK_DIR = Path(__file__).resolve().parent.parent / "benchmark"
+_WORKLOAD_ORDER = {"qa": 0, "extraction": 1, "tool_call": 2}
+_KESTREL_DEFAULT_OUTPUT_TOKENS = {"qa": 25, "extraction": 65, "tool_call": 45}
+
+
+def _load_kestrel_tasks() -> List[Dict[str, Any]]:
+    """Loads Kestrel Robotics benchmark tasks ordered by workload (qa, extraction, tool_call)."""
+    if not (BENCHMARK_DIR / "tasks").exists():
+        return []
+    tasks = load_tasks(BENCHMARK_DIR)
+    return sorted(tasks, key=lambda t: (_WORKLOAD_ORDER.get(t["workload"], 99), t["id"]))
+
+
+def _kestrel_menu_description() -> str:
+    """Builds a concise description of the available Kestrel Robotics benchmark tasks."""
+    try:
+        tasks = _load_kestrel_tasks()
+    except Exception:
+        tasks = []
+    if not tasks:
+        return "Kestrel Robotics benchmark v1.0 tasks (qa, extraction, tool_call) with shared tool catalog."
+    ids = ", ".join(t["id"] for t in tasks)
+    return f"Kestrel Robotics benchmark v1.0 ({len(tasks)} tasks: {ids}; 8 shared tools, 5 docs, history)."
+
+
 PRELOADED_EXAMPLES = {
     "1": {
         "name": "Customer Support RAG Assistant",
@@ -82,6 +108,13 @@ PRELOADED_EXAMPLES = {
         ],
         "query": "I opened and tested the UltraBook Air 14 Laptop 10 days after delivery—can I return it, and what fee applies?",
         "expected_output_tokens": 120,
+        "monthly_requests": 25000,
+    },
+    "2": {
+        "name": "Kestrel Robotics Benchmark",
+        "description": _kestrel_menu_description(),
+        "kind": "kestrel",
+        "model": "qwen2.5-7b",
         "monthly_requests": 25000,
     },
 }
@@ -312,6 +345,236 @@ def build_reframed_guidance(
         "unscoped_report": unscoped_report,
         "reframed_report": reframed_report,
         "scoped_report": scoped_report,
+        "baseline_output_tokens": reframed_report.expected_output_tokens,
+        "context_summary": f"{len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG",
+    }
+
+
+def assess_kestrel_task(
+    task: Dict[str, Any],
+    query: str,
+    base_output_tokens: int,
+) -> Dict[str, Any]:
+    """Assesses context overhead and history reliance for a Kestrel Robotics benchmark task."""
+    workload = task["workload"]
+    seg = task["segments"]
+    retrieved = seg.get("retrieved") or []
+    tools = seg.get("tools") or []
+    history = seg.get("history") or []
+    gold_idx = task.get("gold_doc")
+    has_gold = isinstance(gold_idx, int) and 0 <= gold_idx < len(retrieved)
+    gold_title = retrieved[gold_idx]["title"] if has_gold else "N/A"
+    target_tool_name = (task.get("grader") or {}).get("name") if workload == "tool_call" else None
+
+    has_explicit_id = bool(re.search(r"\b(KR4?-\d+|INV-\d+|SC-[A-Z]+-\d+|K[2349]|Stowbot)\b", query))
+    history_required = bool(history) and not has_explicit_id
+
+    cost_drivers: List[Dict[str, str]] = []
+    if len(retrieved) > 1 and has_gold:
+        cost_drivers.append({
+            "prefix": "",
+            "item": f"Unscoped Retrieved Context ({len(retrieved)} docs)",
+            "reason": (
+                f"All {len(retrieved)} documents are included when only gold_doc #{gold_idx + 1} "
+                f"('{gold_title}') is needed to answer."
+            ),
+        })
+    if tools:
+        if workload in ("qa", "extraction"):
+            cost_drivers.append({
+                "prefix": "",
+                "item": f"Unused Tool Catalogue ({len(tools)} tools)",
+                "reason": (
+                    f"All {len(tools)} Kestrel tool schemas are attached even though '{workload}' "
+                    "instructions forbid calling tools."
+                ),
+            })
+        else:
+            cost_drivers.append({
+                "prefix": "",
+                "item": f"Unscoped Tool Catalogue ({len(tools)} tools)",
+                "reason": (
+                    f"All {len(tools)} Kestrel tool schemas are attached when only "
+                    f"'{target_tool_name}' is required."
+                ),
+            })
+    if history_required:
+        cost_drivers.append({
+            "prefix": "",
+            "item": "History-Dependent Query",
+            "reason": (
+                f"Query depends on {len(history) // 2} prior conversation turn(s) for device/order/location context."
+            ),
+        })
+
+    gold_badge = f"1 of {len(retrieved)} ({gold_title})" if has_gold else f"{len(retrieved)} docs"
+    tools_badge = (
+        f"{len(tools)} loaded ({'1' if target_tool_name else '0'} needed)"
+        if tools
+        else "None loaded"
+    )
+
+    return {
+        "mode": "kestrel",
+        "status": "OPTIMIZABLE" if ((len(retrieved) > 1 and has_gold) or tools) else "COMPLETE",
+        "task_id": task["id"],
+        "workload": workload,
+        "gold_doc_title": gold_title,
+        "retrieved_count": len(retrieved),
+        "tools_count": len(tools),
+        "target_tool": target_tool_name,
+        "history_required": history_required,
+        "matched_products": [task["id"]],
+        "history_products": [],
+        "asks_policy_info": False,
+        "has_timeframe": True,
+        "has_condition": True,
+        "missing_fields": [],
+        "section4_title": "4. BENCHMARK CONTEXT AUDIT & COST DRIVERS",
+        "drivers_empty_msg": "None: benchmark context is already scoped to the gold document and required tools.",
+        "checks": [
+            ("Task / Workload", f"{task['id']} ({workload})", True),
+            ("Gold Document", gold_badge, not (len(retrieved) > 1 and has_gold)),
+            ("Tool Catalogue", tools_badge, not bool(tools)),
+        ],
+        "cost_drivers": cost_drivers,
+        "warnings": [],
+        "adjusted_output_tokens": base_output_tokens,
+        "estimated_turns": 1,
+        "retry_multiplier": 1.0,
+    }
+
+
+def build_kestrel_guidance(
+    verifier: PromptCostVerifier,
+    model_input: str,
+    task: Dict[str, Any],
+    query: str,
+    base_output_tokens: int,
+    volume: int,
+    current_report: CostReport,
+) -> Dict[str, Any]:
+    """Computes exact ablation/scoping scenarios (gold_doc only, scoped tools, combined) for a Kestrel task."""
+    seg = task["segments"]
+    retrieved = seg.get("retrieved") or []
+    tools = seg.get("tools") or []
+    gold_idx = task.get("gold_doc")
+    has_gold = isinstance(gold_idx, int) and 0 <= gold_idx < len(retrieved)
+    gold_title = retrieved[gold_idx]["title"] if has_gold else "All retrieved docs"
+    gold_retrieved = [retrieved[gold_idx]] if has_gold else retrieved
+
+    target_tool_name = (task.get("grader") or {}).get("name") if task["workload"] == "tool_call" else None
+    scoped_tools = (
+        [t for t in tools if (t.get("function") or {}).get("name") == target_tool_name]
+        if target_tool_name
+        else []
+    )
+
+    gold_doc_report = (
+        verifier.calculate_cost(
+            segments={**seg, "retrieved": gold_retrieved},
+            query=query,
+            model=model_input,
+            expected_output_tokens=base_output_tokens,
+            monthly_requests=volume,
+        )
+        if (has_gold and len(retrieved) > 1)
+        else current_report
+    )
+
+    scoped_tools_report = (
+        verifier.calculate_cost(
+            segments={**seg, "tools": scoped_tools},
+            query=query,
+            model=model_input,
+            expected_output_tokens=base_output_tokens,
+            monthly_requests=volume,
+        )
+        if tools
+        else current_report
+    )
+
+    optimized_report = (
+        verifier.calculate_cost(
+            segments={**seg, "retrieved": gold_retrieved, "tools": scoped_tools},
+            query=query,
+            model=model_input,
+            expected_output_tokens=base_output_tokens,
+            monthly_requests=volume,
+        )
+        if ((has_gold and len(retrieved) > 1) or tools)
+        else current_report
+    )
+
+    base_cost = current_report.total_cost_per_request
+
+    def _row(label: str, rep: CostReport) -> Dict[str, Any]:
+        cost = rep.total_cost_per_request
+        saved = max(0.0, base_cost - cost)
+        pct = (saved / base_cost * 100.0) if base_cost > 0 else 0.0
+        return {
+            "label": label,
+            "in_tok": rep.total_prompt_tokens,
+            "out_tok": rep.expected_output_tokens,
+            "turns": 1,
+            "resolved_cost": cost,
+            "monthly_cost": cost * volume,
+            "saved_pct": pct,
+            "monthly_saved": saved * volume,
+        }
+
+    scenario_rows: List[Dict[str, Any]] = [_row("Full Benchmark Prompt", current_report)]
+    if has_gold and len(retrieved) > 1:
+        scenario_rows.append(_row(f"Gold Doc Only (1/{len(retrieved)} docs)", gold_doc_report))
+    if tools:
+        tool_lbl = f"Scoped Tool (1/{len(tools)} tools)" if target_tool_name else f"Drop Unused Tools (0/{len(tools)})"
+        scenario_rows.append(_row(tool_lbl, scoped_tools_report))
+    if has_gold and len(retrieved) > 1 and tools:
+        scenario_rows.append(_row("Gold Doc + Scoped Tools", optimized_report))
+
+    ret_before = current_report.tokens_by_segment.get("retrieved", 0)
+    ret_after = optimized_report.tokens_by_segment.get("retrieved", 0)
+    tools_before = current_report.tokens_by_segment.get("tools", 0)
+    tools_after = optimized_report.tokens_by_segment.get("tools", 0)
+    tot_before = current_report.total_prompt_tokens
+    tot_after = optimized_report.total_prompt_tokens
+
+    if target_tool_name:
+        recommendation = (
+            f"Keep only gold_doc '{gold_title}' (retrieved: {ret_before} -> {ret_after} tok) and scope tools "
+            f"to '{target_tool_name}' ({tools_before} -> {tools_after} tok) to cut prompt {tot_before} -> {tot_after} tok."
+        )
+    else:
+        recommendation = (
+            f"Keep only gold_doc '{gold_title}' (retrieved: {ret_before} -> {ret_after} tok) and drop the unused "
+            f"tool catalogue ({tools_before} -> 0 tok) to cut prompt {tot_before} -> {tot_after} tok."
+        )
+
+    return {
+        "mode": "kestrel",
+        "needs_reframe": False,
+        "is_scoped": False,
+        "target_product": f"{task['id']} ({task['workload']})",
+        "from_history": False,
+        "reframed_query": recommendation,
+        "unscoped_report": current_report,
+        "reframed_report": scoped_tools_report,
+        "scoped_report": optimized_report,
+        "scenario_rows": scenario_rows,
+        "baseline_output_tokens": base_output_tokens,
+        "section5_title": "5. CONTEXT SCOPING & COST COMPARISON",
+        "pdf_opt_title": "COST OPTIMIZATION & CONTEXT SCOPING ANALYSIS",
+        "callout_header": f"Task: {task['id']} ({task['workload']})   |   Gold Doc: {gold_title}",
+        "callout_sublabel": "Recommended Context Scoping:",
+        "callout_value": recommendation,
+        "scope_effect_line": (
+            f"Retrieved {ret_before} -> {ret_after} tok | Tools {tools_before} -> {tools_after} tok "
+            f"| Total {tot_before} -> {tot_after} tok"
+        ),
+        "context_summary": (
+            f"Kestrel Robotics benchmark v1.0 task '{task['id']}' ({task['workload']}); "
+            f"{len(retrieved)} retrieved docs, {len(tools)} tools"
+        ),
     }
 
 
@@ -343,6 +606,9 @@ def _collect_scenario_rows(
     volume: int,
 ) -> List[Dict[str, Any]]:
     """Builds comparison rows for Unscoped / Current vs. Reframed vs. Scoped KB scenarios."""
+    if "scenario_rows" in guidance:
+        return guidance["scenario_rows"]
+
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
     unscoped_report = guidance["unscoped_report"]
     reframed_report = guidance["reframed_report"]
@@ -502,44 +768,63 @@ def format_full_report(
         for label, _, single, _ in proj_rows:
             lines.append(f"  {label:<24} ${single:>19,.2f}")
 
-    matched_str = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
-    timeframe_str = (
-        "Present" if assessment["has_timeframe"]
-        else ("Not required (general policy)" if assessment["asks_policy_info"] else "MISSING")
-    )
-    condition_str = "Present" if assessment["has_condition"] else "MISSING"
+    if "checks" in assessment:
+        checks = assessment["checks"]
+    else:
+        matched_str = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
+        timeframe_str = (
+            "Present" if assessment["has_timeframe"]
+            else ("Not required (general policy)" if assessment["asks_policy_info"] else "MISSING")
+        )
+        condition_str = "Present" if assessment["has_condition"] else "MISSING"
+        checks = [
+            ("Product Name", matched_str, matched_str != "MISSING"),
+            ("Return Timeframe", timeframe_str, timeframe_str != "MISSING"),
+            ("Condition / Defect", condition_str, condition_str != "MISSING"),
+        ]
+
     lines.extend([
         "",
-        "4. QUERY COMPLETENESS & MISSING COST DRIVERS",
+        assessment.get("section4_title", "4. QUERY COMPLETENESS & MISSING COST DRIVERS"),
         sep_light,
-        f"  Product Name       : {matched_str}",
-        f"  Return Timeframe   : {timeframe_str}",
-        f"  Condition / Defect : {condition_str}",
+    ])
+    for lbl, val, _ in checks:
+        lines.append(f"  {lbl:<19}: {val}")
+    lines.extend([
         "",
         "  Details Increasing Cost:",
     ])
     if assessment["cost_drivers"]:
         for driver in assessment["cost_drivers"]:
-            lines.append(f"    * Missing {driver['item']}: {driver['reason']}")
+            prefix = driver.get("prefix", "Missing ")
+            lines.append(f"    * {prefix}{driver['item']}: {driver['reason']}")
     else:
-        lines.append("    * None: product name, timeframe, and condition are all specified.")
+        lines.append(f"    * {assessment.get('drivers_empty_msg', 'None: product name, timeframe, and condition are all specified.')}")
 
     scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
-    ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
-    ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
-    source_note = " (from chat history)" if guidance["from_history"] else ""
     lines.extend([
         "",
-        "5. QUESTION REFRAMING & COST COMPARISON",
+        guidance.get("section5_title", "5. QUESTION REFRAMING & COST COMPARISON"),
         sep_light,
-        f"  Target Product{source_note}: {guidance['target_product']}",
     ])
-    if guidance["needs_reframe"]:
-        lines.append(f"  Suggested Reframed Question : \"{guidance['reframed_query']}\"")
+    if "callout_header" in guidance:
+        lines.extend([
+            f"  {guidance['callout_header']}",
+            f"  {guidance['callout_sublabel']} {guidance['callout_value']}",
+            f"  Scoping Effect     : {guidance['scope_effect_line']}",
+        ])
     else:
-        lines.append("  Question Framing            : Already complete (no retry turns expected).")
+        ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
+        ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
+        source_note = " (from chat history)" if guidance["from_history"] else ""
+        lines.append(f"  Target Product{source_note}: {guidance['target_product']}")
+        if guidance["needs_reframe"]:
+            lines.append(f"  Suggested Reframed Question : \"{guidance['reframed_query']}\"")
+        else:
+            lines.append("  Question Framing            : Already complete (no retry turns expected).")
+        lines.append(f"  Single-Product KB Effect    : Scopes retrieved context from {ret_before} -> {ret_after} tok")
+
     lines.extend([
-        f"  Single-Product KB Effect    : Scopes retrieved context from {ret_before} -> {ret_after} tok",
         "",
         f"  {'Scenario':<29} {'In':>5} {'Out':>5} {'Turns':>5} {'Resolved/Q':>12} {f'Mo ({volume:,})':>12} {'Savings':>12}",
         "  " + "-" * 86,
@@ -632,23 +917,42 @@ def format_markdown_report(
         else:
             lines.append(f"| {label} | ${single:,.2f} |")
 
+    md_sec4 = assessment.get("section4_title", "4. QUERY COMPLETENESS & MISSING COST DRIVERS")
+    md_sec4_title = md_sec4.split(". ", 1)[1].title() if ". " in md_sec4 else md_sec4
     lines.extend([
         "",
-        "## 4. Query Completeness & Missing Cost Drivers",
+        f"## 4. {md_sec4_title}",
         "",
     ])
+    if "checks" in assessment:
+        for lbl, val, _ in assessment["checks"]:
+            lines.append(f"- **{lbl}:** {val}")
+        lines.append("")
     if assessment["cost_drivers"]:
         for driver in assessment["cost_drivers"]:
-            lines.append(f"- **Missing {driver['item']}:** {driver['reason']}")
+            prefix = driver.get("prefix", "Missing ")
+            lines.append(f"- **{prefix}{driver['item']}:** {driver['reason']}")
     else:
-        lines.append("- None: product name, timeframe, and condition are all specified.")
+        lines.append(f"- {assessment.get('drivers_empty_msg', 'None: product name, timeframe, and condition are all specified.')}")
 
+    md_sec5 = guidance.get("section5_title", "5. QUESTION REFRAMING & COST COMPARISON")
+    md_sec5_title = md_sec5.split(". ", 1)[1].title() if ". " in md_sec5 else md_sec5
     lines.extend([
         "",
-        "## 5. Question Reframing & Cost Comparison",
+        f"## 5. {md_sec5_title}",
         "",
-        f"- **Target Product:** {guidance['target_product']}" + (" *(from chat history)*" if guidance["from_history"] else ""),
-        f"- **Suggested Question:** `{guidance['reframed_query']}`",
+    ])
+    if "callout_header" in guidance:
+        lines.extend([
+            f"- **{guidance['callout_header']}**",
+            f"- **{guidance['callout_sublabel']}** {guidance['callout_value']}",
+        ])
+    else:
+        lines.extend([
+            f"- **Target Product:** {guidance['target_product']}" + (" *(from chat history)*" if guidance["from_history"] else ""),
+            f"- **Suggested Question:** `{guidance['reframed_query']}`",
+        ])
+    lines.extend([
         "",
         f"| Scenario | Input Tok | Output Tok | Turns | Resolved / Query | Monthly ({volume:,}) | Savings |",
         "|---|---:|---:|---:|---:|---:|---:|",
@@ -911,26 +1215,33 @@ def generate_pdf_report(
     proj_tbl.scale(1.0, 1.42)
 
     # ---- Start Optimization & Reframing Page ----
-    opt_title = "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS"
+    opt_title = guidance.get("pdf_opt_title", "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS")
     flow.new_page(subtitle=opt_title)
 
     # 4. Query Completeness & Missing Cost Drivers (box expands dynamically with bullet count!)
-    matched_val = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
-    tf_val = "Present" if assessment["has_timeframe"] else ("N/A (policy info)" if assessment["asks_policy_info"] else "MISSING")
-    cond_val = "Present" if assessment["has_condition"] else "MISSING"
-    checks = [
-        ("Product Name", matched_val, matched_val != "MISSING"),
-        ("Return Timeframe", tf_val, tf_val != "MISSING"),
-        ("Condition / Defect", cond_val, cond_val != "MISSING"),
-    ]
+    if "checks" in assessment:
+        checks = assessment["checks"]
+    else:
+        matched_val = ", ".join(assessment["matched_products"]) if assessment["matched_products"] else "MISSING"
+        tf_val = "Present" if assessment["has_timeframe"] else ("N/A (policy info)" if assessment["asks_policy_info"] else "MISSING")
+        cond_val = "Present" if assessment["has_condition"] else "MISSING"
+        checks = [
+            ("Product Name", matched_val, matched_val != "MISSING"),
+            ("Return Timeframe", tf_val, tf_val != "MISSING"),
+            ("Condition / Defect", cond_val, cond_val != "MISSING"),
+        ]
 
     if assessment["cost_drivers"]:
         wrapped_drivers = [
-            textwrap.fill(f"• Missing {d['item']}: {d['reason']}", width=102)
+            textwrap.fill(f"• {d.get('prefix', 'Missing ')}{d['item']}: {d['reason']}", width=102)
             for d in assessment["cost_drivers"]
         ]
     else:
-        wrapped_drivers = ["• None: product name, timeframe, and condition are all specified (1-turn resolution)."]
+        empty_msg = assessment.get(
+            "drivers_empty_msg",
+            "None: product name, timeframe, and condition are all specified (1-turn resolution).",
+        )
+        wrapped_drivers = [f"• {empty_msg}"]
 
     line_step = 0.0165
     bullet_gap = 0.011
@@ -939,7 +1250,8 @@ def generate_pdf_report(
     badge_h = 0.048
     sec4_h = badge_h + 0.014 + drivers_box_h
 
-    flow.section_heading("4. QUERY COMPLETENESS & MISSING COST DRIVERS", needed_body_h=sec4_h, cont_title=opt_title)
+    sec4_heading = assessment.get("section4_title", "4. QUERY COMPLETENESS & MISSING COST DRIVERS")
+    flow.section_heading(sec4_heading, needed_body_h=sec4_h, cont_title=opt_title)
     badge_bottom = flow.y - badge_h
     chk_w = 0.288
     for idx, (lbl, val, ok) in enumerate(checks):
@@ -969,17 +1281,30 @@ def generate_pdf_report(
     flow.y = drivers_bottom - 0.018
 
     # 5. Question Reframing & Cost Comparison (callout + table + bar chart sized dynamically)
-    ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
-    ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
-    source_note = " (from chat history)" if guidance["from_history"] else ""
-    wrapped_reframe = textwrap.fill(f'"{guidance["reframed_query"]}"', width=94)
+    if "callout_header" in guidance:
+        callout_hdr = guidance["callout_header"]
+        reframe_label = guidance["callout_sublabel"]
+        callout_body = guidance["callout_value"]
+    else:
+        ret_before = guidance["unscoped_report"].tokens_by_segment.get("retrieved", 0)
+        ret_after = guidance["scoped_report"].tokens_by_segment.get("retrieved", 0)
+        source_note = " (from chat history)" if guidance["from_history"] else ""
+        callout_hdr = (
+            f"Target Product{source_note}: {guidance['target_product']}   |   "
+            f"Single-Product KB Scope: retrieved {ret_before} -> {ret_after} tok"
+        )
+        reframe_label = "Suggested Reframed Question:" if guidance["needs_reframe"] else "Current Question (Already Complete):"
+        callout_body = f'"{guidance["reframed_query"]}"'
+
+    wrapped_reframe = textwrap.fill(callout_body, width=94)
     ref_lines = wrapped_reframe.count("\n") + 1
     ref_box_h = 0.052 + ref_lines * 0.0165
     comp_h = (len(scenario_rows) + 1) * 0.029 + 0.014
     cbar_h = max(0.105, len(scenario_rows) * 0.038 + 0.035)
     sec5_h = ref_box_h + 0.014 + comp_h + 0.042 + cbar_h
 
-    flow.section_heading("5. QUESTION REFRAMING & COST COMPARISON", needed_body_h=sec5_h, cont_title=opt_title)
+    sec5_heading = guidance.get("section5_title", "5. QUESTION REFRAMING & COST COMPARISON")
+    flow.section_heading(sec5_heading, needed_body_h=sec5_h, cont_title=opt_title)
     ref_bottom = flow.y - ref_box_h
     flow.fig.add_artist(FancyBboxPatch(
         (0.05, ref_bottom), 0.90, ref_box_h, boxstyle="round,pad=0.004,rounding_size=0.008",
@@ -987,11 +1312,9 @@ def generate_pdf_report(
     ))
     flow.fig.text(
         0.065, flow.y - 0.016,
-        f"Target Product{source_note}: {guidance['target_product']}   |   "
-        f"Single-Product KB Scope: retrieved {ret_before} -> {ret_after} tok",
+        callout_hdr,
         color="#1E40AF", fontsize=8.2, fontweight="bold",
     )
-    reframe_label = "Suggested Reframed Question:" if guidance["needs_reframe"] else "Current Question (Already Complete):"
     flow.fig.text(0.065, flow.y - 0.036, reframe_label, color="#475569", fontsize=7.8, fontweight="bold")
     flow.fig.text(0.065, flow.y - 0.053, wrapped_reframe, color="#0F172A", fontsize=8.5, va="top", linespacing=1.28)
 
@@ -1028,10 +1351,11 @@ def generate_pdf_report(
     c_costs = [r["monthly_cost"] for r in reversed(scenario_rows)]
     c_saves = [r["saved_pct"] for r in reversed(scenario_rows)]
     c_colors = []
-    for r in reversed(scenario_rows):
+    rev_rows = list(reversed(scenario_rows))
+    for idx, r in enumerate(rev_rows):
         if r["saved_pct"] == 0:
             c_colors.append("#DC2626" if not is_complete else "#64748B")
-        elif "Single-Product" in r["label"]:
+        elif idx == 0:
             c_colors.append("#16A34A")
         else:
             c_colors.append("#2563EB")
@@ -1056,8 +1380,9 @@ def generate_pdf_report(
             f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
             f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
         )
+    context_desc = guidance.get("context_summary", f"{len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG")
     insight_lines.append(
-        f"Evaluated KB Context: {len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG; "
+        f"Evaluated Context: {context_desc}; "
         f"active segments: {', '.join(s for s, _ in active_segs)}."
     )
     wrapped_insights = [textwrap.fill(f"• {ins}", width=102) for ins in insight_lines]
@@ -1271,6 +1596,34 @@ def export_report(session_history: List[Dict[str, Any]]) -> None:
     print(f"[Markdown Report: {md_path}]\n")
 
 
+def _select_kestrel_task(tasks: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Displays Kestrel Robotics benchmark tasks and prompts the user to select one."""
+    if not tasks:
+        print(f"\nNo Kestrel Robotics benchmark tasks found under '{BENCHMARK_DIR}'.\n")
+        return None
+
+    print(f"\nLoaded Kestrel Robotics Benchmark v1.0 ({len(tasks)} tasks):")
+    for idx, task in enumerate(tasks, 1):
+        q_preview = textwrap.shorten(task["query"], width=58, placeholder="...")
+        print(f"  [{idx}] {task['id']:<8} ({task['workload']:<10}) - {q_preview}")
+
+    while True:
+        try:
+            raw = input(f"Select a Kestrel task (1-{len(tasks)} or task id, default: 1 / {tasks[0]['id']}): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if not raw:
+            return tasks[0]
+        if raw.isdigit():
+            pos = int(raw) - 1
+            if 0 <= pos < len(tasks):
+                return tasks[pos]
+        for task in tasks:
+            if task["id"].lower() == raw.lower():
+                return task
+        print(f"Task '{raw}' not found. Enter 1-{len(tasks)} or a valid task id.")
+
+
 def main():
     verifier = PromptCostVerifier()
     session_history: List[Dict[str, Any]] = []
@@ -1279,7 +1632,7 @@ def main():
     print("              INTERACTIVE PROMPT COST VERIFIER")
     print("=" * 70)
     print("Attributes tokens and exact costs across all prompt segments:")
-    print("System, Instructions, Examples, Retrieved Context, History, and Query.")
+    print("System, Instructions, Tools, Examples, Retrieved Context, History, and Query.")
     print(f"\nAvailable catalog models: {', '.join(PRICING_CATALOG.keys())}")
 
     while True:
@@ -1309,66 +1662,121 @@ def main():
             continue
         elif choice in ("r", "run"):
             choice = "1"
+        elif choice in ("k", "kestrel", "benchmark"):
+            choice = "2"
 
         preloaded = PRELOADED_EXAMPLES.get(choice)
         if not preloaded:
-            print("Invalid option. Please select [R], [1], [h], [d], [e], or [q].")
+            print("Invalid option. Please select [R], [1], [2], [h], [d], [e], or [q].")
             continue
 
         print(f"\n[Loaded Example: {preloaded['name']}]")
         model_input = preloaded["model"]
-        system = preloaded["system"]
-        instructions = preloaded["instructions"]
-        examples = preloaded["examples"]
-        retrieved = preloaded["retrieved"]
-        history_data = preloaded["history"]
-        base_output_tokens = preloaded["expected_output_tokens"]
         volume = preloaded["monthly_requests"]
 
-        print("\nLoaded 5-Product Return Policy Knowledge Base:")
-        for idx, prod in enumerate(PRODUCT_CATALOG, 1):
-            print(f"  {idx}. {prod['name']}")
+        if preloaded.get("kind") == "kestrel":
+            task = _select_kestrel_task(_load_kestrel_tasks())
+            if not task:
+                continue
 
-        try:
-            print(f"\nDefault customer question: {preloaded['query']}")
-            query_in = input("What is the customer question? (press Enter for default): ").strip()
-            query = query_in if query_in else preloaded["query"]
-        except (EOFError, KeyboardInterrupt):
-            print("\nAborted prompt input.")
-            continue
+            seg = task["segments"]
+            retrieved_docs = seg.get("retrieved") or []
+            tools_list = seg.get("tools") or []
+            history_data = seg.get("history") or []
+            gold_idx = task.get("gold_doc")
+            gold_title = (
+                retrieved_docs[gold_idx]["title"]
+                if isinstance(gold_idx, int) and 0 <= gold_idx < len(retrieved_docs)
+                else "N/A"
+            )
+            print(
+                f"\nSelected Task '{task['id']}' ({task['workload']}): "
+                f"{len(retrieved_docs)} retrieved docs (gold_doc: {gold_title}), "
+                f"{len(tools_list)} tools, {len(history_data) // 2} history turns."
+            )
 
-        assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
-        output_tokens = assessment["adjusted_output_tokens"]
-        scoped_retrieved, is_scoped = select_retrieved_kb(assessment["matched_products"], retrieved)
-        segments = {
-            "system": system,
-            "instructions": instructions,
-            "examples": examples,
-            "retrieved": scoped_retrieved,
-            "history": history_data,
-        }
+            try:
+                print(f"\nDefault benchmark query: {task['query']}")
+                query_in = input("Enter query to test (press Enter for default): ").strip()
+                query = query_in if query_in else task["query"]
+            except (EOFError, KeyboardInterrupt):
+                print("\nAborted prompt input.")
+                continue
 
-        print("\nCalculating token attribution and costs...")
-        report = verifier.calculate_cost(
-            segments=segments,
-            query=query,
-            model=model_input,
-            expected_output_tokens=output_tokens,
-            monthly_requests=volume,
-        )
+            base_output_tokens = _KESTREL_DEFAULT_OUTPUT_TOKENS.get(task["workload"], 40)
+            assessment = assess_kestrel_task(task, query, base_output_tokens)
+            output_tokens = assessment["adjusted_output_tokens"]
 
-        guidance = build_reframed_guidance(
-            verifier=verifier,
-            model_input=model_input,
-            segments=segments,
-            full_kb=retrieved,
-            is_scoped=is_scoped,
-            query=query,
-            base_output_tokens=base_output_tokens,
-            volume=volume,
-            current_report=report,
-            assessment=assessment,
-        )
+            print("\nCalculating token attribution and costs...")
+            report = verifier.calculate_cost(
+                segments=seg,
+                query=query,
+                model=model_input,
+                expected_output_tokens=output_tokens,
+                monthly_requests=volume,
+            )
+
+            guidance = build_kestrel_guidance(
+                verifier=verifier,
+                model_input=model_input,
+                task=task,
+                query=query,
+                base_output_tokens=base_output_tokens,
+                volume=volume,
+                current_report=report,
+            )
+        else:
+            system = preloaded["system"]
+            instructions = preloaded["instructions"]
+            examples = preloaded["examples"]
+            retrieved = preloaded["retrieved"]
+            history_data = preloaded["history"]
+            base_output_tokens = preloaded["expected_output_tokens"]
+
+            print("\nLoaded 5-Product Return Policy Knowledge Base:")
+            for idx, prod in enumerate(PRODUCT_CATALOG, 1):
+                print(f"  {idx}. {prod['name']}")
+
+            try:
+                print(f"\nDefault customer question: {preloaded['query']}")
+                query_in = input("What is the customer question? (press Enter for default): ").strip()
+                query = query_in if query_in else preloaded["query"]
+            except (EOFError, KeyboardInterrupt):
+                print("\nAborted prompt input.")
+                continue
+
+            assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
+            output_tokens = assessment["adjusted_output_tokens"]
+            scoped_retrieved, is_scoped = select_retrieved_kb(assessment["matched_products"], retrieved)
+            segments = {
+                "system": system,
+                "instructions": instructions,
+                "examples": examples,
+                "retrieved": scoped_retrieved,
+                "history": history_data,
+            }
+
+            print("\nCalculating token attribution and costs...")
+            report = verifier.calculate_cost(
+                segments=segments,
+                query=query,
+                model=model_input,
+                expected_output_tokens=output_tokens,
+                monthly_requests=volume,
+            )
+
+            guidance = build_reframed_guidance(
+                verifier=verifier,
+                model_input=model_input,
+                segments=segments,
+                full_kb=retrieved,
+                is_scoped=is_scoped,
+                query=query,
+                base_output_tokens=base_output_tokens,
+                volume=volume,
+                current_report=report,
+                assessment=assessment,
+            )
         run_number = len(session_history) + 1
         now = datetime.now()
         timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
