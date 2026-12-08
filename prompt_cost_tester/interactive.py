@@ -6,6 +6,7 @@ retrieved context, chat history, and user queries. Also includes built-in
 example templates and interactive session history tracking.
 """
 
+import argparse
 from datetime import datetime
 import json
 import os
@@ -14,7 +15,7 @@ import re
 import tempfile
 import textwrap
 from typing import Any, Dict, List, Optional, Tuple
-from ccv import PromptCostVerifier, PRICING_CATALOG, CostReport
+from ccv import PromptCostVerifier, PRICING_CATALOG, CostReport, normalize_endpoint, probe_live_endpoint
 from ccv.tasks import load_tasks
 
 if "MPLCONFIGDIR" not in os.environ:
@@ -25,6 +26,7 @@ if "MPLCONFIGDIR" not in os.environ:
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+plt.rcParams["text.parse_math"] = False
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import FancyBboxPatch
 
@@ -264,6 +266,37 @@ def select_retrieved_kb(matched_products: List[str], full_kb: str) -> Tuple[str,
     return scoped, True
 
 
+def _evaluate_prompt(
+    verifier: PromptCostVerifier,
+    segments: Dict[str, Any],
+    query: str,
+    model_input: str,
+    expected_output_tokens: int,
+    volume: int,
+    live_config: Optional[Dict[str, Any]] = None,
+) -> CostReport:
+    """Evaluates a prompt offline (estimated) or live against a Kaggle/vLLM GPU endpoint."""
+    if live_config and live_config.get("endpoint"):
+        return verifier.calculate_live_cost(
+            segments=segments,
+            query=query,
+            endpoint=live_config["endpoint"],
+            model=model_input,
+            served_model=live_config.get("served_model"),
+            api_key=live_config.get("api_key"),
+            max_tokens=live_config.get("max_tokens", 512),
+            monthly_requests=volume,
+            gpu_index=live_config.get("gpu_index", 0),
+        )
+    return verifier.calculate_cost(
+        segments=segments,
+        query=query,
+        model=model_input,
+        expected_output_tokens=expected_output_tokens,
+        monthly_requests=volume,
+    )
+
+
 def build_reframed_guidance(
     verifier: PromptCostVerifier,
     model_input: str,
@@ -275,6 +308,7 @@ def build_reframed_guidance(
     volume: int,
     current_report: CostReport,
     assessment: Dict[str, Any],
+    live_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Computes a context-aware reframed query and exact cost comparison for the current context."""
     matched = [p for p in assessment["matched_products"] if p != "All 5 products"]
@@ -304,21 +338,25 @@ def build_reframed_guidance(
     else:
         reframed_query = query
 
-    unscoped_report = verifier.calculate_cost(
+    unscoped_report = _evaluate_prompt(
+        verifier=verifier,
         segments={**segments, "retrieved": full_kb},
         query=query,
-        model=model_input,
+        model_input=model_input,
         expected_output_tokens=current_report.expected_output_tokens,
-        monthly_requests=volume,
+        volume=volume,
+        live_config=live_config,
     ) if is_scoped else current_report
 
     reframed_report = (
-        verifier.calculate_cost(
+        _evaluate_prompt(
+            verifier=verifier,
             segments={**segments, "retrieved": full_kb},
             query=reframed_query,
-            model=model_input,
+            model_input=model_input,
             expected_output_tokens=base_output_tokens,
-            monthly_requests=volume,
+            volume=volume,
+            live_config=live_config,
         )
         if needs_reframe
         else unscoped_report
@@ -327,12 +365,14 @@ def build_reframed_guidance(
     scoped_report = (
         current_report
         if (is_scoped and not needs_reframe)
-        else verifier.calculate_cost(
+        else _evaluate_prompt(
+            verifier=verifier,
             segments={**segments, "retrieved": single_kb},
             query=reframed_query,
-            model=model_input,
+            model_input=model_input,
             expected_output_tokens=base_output_tokens,
-            monthly_requests=volume,
+            volume=volume,
+            live_config=live_config,
         )
     )
 
@@ -453,6 +493,7 @@ def build_kestrel_guidance(
     base_output_tokens: int,
     volume: int,
     current_report: CostReport,
+    live_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Computes exact ablation/scoping scenarios (gold_doc only, scoped tools, combined) for a Kestrel task."""
     seg = task["segments"]
@@ -471,57 +512,60 @@ def build_kestrel_guidance(
     )
 
     gold_doc_report = (
-        verifier.calculate_cost(
+        _evaluate_prompt(
+            verifier=verifier,
             segments={**seg, "retrieved": gold_retrieved},
             query=query,
-            model=model_input,
+            model_input=model_input,
             expected_output_tokens=base_output_tokens,
-            monthly_requests=volume,
+            volume=volume,
+            live_config=live_config,
         )
         if (has_gold and len(retrieved) > 1)
         else current_report
     )
 
     scoped_tools_report = (
-        verifier.calculate_cost(
+        _evaluate_prompt(
+            verifier=verifier,
             segments={**seg, "tools": scoped_tools},
             query=query,
-            model=model_input,
+            model_input=model_input,
             expected_output_tokens=base_output_tokens,
-            monthly_requests=volume,
+            volume=volume,
+            live_config=live_config,
         )
         if tools
         else current_report
     )
 
     optimized_report = (
-        verifier.calculate_cost(
+        _evaluate_prompt(
+            verifier=verifier,
             segments={**seg, "retrieved": gold_retrieved, "tools": scoped_tools},
             query=query,
-            model=model_input,
+            model_input=model_input,
             expected_output_tokens=base_output_tokens,
-            monthly_requests=volume,
+            volume=volume,
+            live_config=live_config,
         )
         if ((has_gold and len(retrieved) > 1) or tools)
         else current_report
     )
 
     base_cost = current_report.total_cost_per_request
+    base_gpu_cost = current_report.gpu_cost_per_request
 
     def _row(label: str, rep: CostReport) -> Dict[str, Any]:
-        cost = rep.total_cost_per_request
-        saved = max(0.0, base_cost - cost)
-        pct = (saved / base_cost * 100.0) if base_cost > 0 else 0.0
-        return {
-            "label": label,
-            "in_tok": rep.total_prompt_tokens,
-            "out_tok": rep.expected_output_tokens,
-            "turns": 1,
-            "resolved_cost": cost,
-            "monthly_cost": cost * volume,
-            "saved_pct": pct,
-            "monthly_saved": saved * volume,
-        }
+        return _build_scenario_row(
+            label=label,
+            rep=rep,
+            turns=1,
+            retry_multiplier=1.0,
+            base_cost=base_cost,
+            base_gpu_cost=base_gpu_cost,
+            volume=volume,
+        )
 
     scenario_rows: List[Dict[str, Any]] = [_row("Full Benchmark Prompt", current_report)]
     if has_gold and len(retrieved) > 1:
@@ -578,6 +622,41 @@ def build_kestrel_guidance(
     }
 
 
+def _build_scenario_row(
+    label: str,
+    rep: CostReport,
+    turns: int,
+    retry_multiplier: float,
+    base_cost: float,
+    base_gpu_cost: float,
+    volume: int,
+) -> Dict[str, Any]:
+    """Builds a unified comparison row containing both API token cost and GPU compute cost."""
+    resolved_cost = rep.total_cost_per_request * retry_multiplier
+    saved = max(0.0, base_cost - resolved_cost)
+    pct = (saved / base_cost * 100.0) if base_cost > 0 else 0.0
+
+    resolved_gpu_sec = rep.estimated_gpu_seconds * retry_multiplier
+    resolved_gpu_cost = rep.gpu_cost_per_request * retry_multiplier
+    gpu_saved = max(0.0, base_gpu_cost - resolved_gpu_cost)
+    gpu_saved_pct = (gpu_saved / base_gpu_cost * 100.0) if base_gpu_cost > 0 else 0.0
+    return {
+        "label": label,
+        "in_tok": rep.total_prompt_tokens,
+        "out_tok": rep.expected_output_tokens,
+        "turns": turns,
+        "resolved_cost": resolved_cost,
+        "monthly_cost": resolved_cost * volume,
+        "saved_pct": pct,
+        "monthly_saved": saved * volume,
+        "resolved_gpu_sec": resolved_gpu_sec,
+        "resolved_gpu_cost": resolved_gpu_cost,
+        "monthly_gpu_cost": resolved_gpu_cost * volume,
+        "gpu_saved_pct": gpu_saved_pct,
+        "monthly_gpu_saved": gpu_saved * volume,
+    }
+
+
 def _collect_projection_rows(report: CostReport, volume: int, retry_multiplier: float) -> List[Tuple[str, int, float, float]]:
     """Builds sorted (label, count, single_call_monthly, resolved_monthly) projection rows."""
     tiers: Dict[int, str] = {
@@ -586,10 +665,7 @@ def _collect_projection_rows(report: CostReport, volume: int, retry_multiplier: 
         100_000: "100,000 / mo",
         1_000_000: "1,000,000 / mo",
     }
-    if volume in tiers:
-        tiers[volume] = f"{volume:,} / mo (Target)"
-    else:
-        tiers[volume] = f"{volume:,} / mo (Target)"
+    tiers[volume] = f"{volume:,} / mo (Target)"
 
     rows: List[Tuple[str, int, float, float]] = []
     for count in sorted(tiers):
@@ -609,80 +685,53 @@ def _collect_scenario_rows(
     if "scenario_rows" in guidance:
         return guidance["scenario_rows"]
 
-    current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    retry_mult = assessment["retry_multiplier"]
+    current_resolved = report.total_cost_per_request * retry_mult
+    current_gpu_resolved = report.gpu_cost_per_request * retry_mult
     unscoped_report = guidance["unscoped_report"]
     reframed_report = guidance["reframed_report"]
     scoped_report = guidance["scoped_report"]
 
     if guidance["is_scoped"] and assessment["status"] == "COMPLETE":
-        unscoped_cost = unscoped_report.total_cost_per_request
-        sc_cost = report.total_cost_per_request
-        saved = unscoped_cost - sc_cost
-        pct = (saved / unscoped_cost * 100.0) if unscoped_cost > 0 else 0.0
+        base_cost = unscoped_report.total_cost_per_request
+        base_gpu = unscoped_report.gpu_cost_per_request
         return [
-            {
-                "label": "Unscoped 5-Product KB",
-                "in_tok": unscoped_report.total_prompt_tokens,
-                "out_tok": unscoped_report.expected_output_tokens,
-                "turns": 1,
-                "resolved_cost": unscoped_cost,
-                "monthly_cost": unscoped_cost * volume,
-                "saved_pct": 0.0,
-                "monthly_saved": 0.0,
-            },
-            {
-                "label": "Current (Single-Product KB)",
-                "in_tok": report.total_prompt_tokens,
-                "out_tok": report.expected_output_tokens,
-                "turns": 1,
-                "resolved_cost": sc_cost,
-                "monthly_cost": sc_cost * volume,
-                "saved_pct": pct,
-                "monthly_saved": saved * volume,
-            },
+            _build_scenario_row("Unscoped 5-Product KB", unscoped_report, 1, 1.0, base_cost, base_gpu, volume),
+            _build_scenario_row("Current (Single-Product KB)", report, 1, 1.0, base_cost, base_gpu, volume),
         ]
 
     rows: List[Dict[str, Any]] = [
-        {
-            "label": "Current Query",
-            "in_tok": report.total_prompt_tokens,
-            "out_tok": report.expected_output_tokens,
-            "turns": assessment["estimated_turns"],
-            "resolved_cost": current_resolved,
-            "monthly_cost": current_resolved * volume,
-            "saved_pct": 0.0,
-            "monthly_saved": 0.0,
-        }
+        _build_scenario_row(
+            "Current Query",
+            report,
+            assessment["estimated_turns"],
+            retry_mult,
+            current_resolved,
+            current_gpu_resolved,
+            volume,
+        )
     ]
 
     if assessment["status"] == "INCOMPLETE" and not guidance["is_scoped"]:
-        ref_cost = reframed_report.total_cost_per_request
-        ref_saved = current_resolved - ref_cost
-        ref_pct = (ref_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
-        rows.append({
-            "label": "Reframed Query (Full KB)",
-            "in_tok": reframed_report.total_prompt_tokens,
-            "out_tok": reframed_report.expected_output_tokens,
-            "turns": 1,
-            "resolved_cost": ref_cost,
-            "monthly_cost": ref_cost * volume,
-            "saved_pct": ref_pct,
-            "monthly_saved": ref_saved * volume,
-        })
+        rows.append(_build_scenario_row(
+            "Reframed Query (Full KB)",
+            reframed_report,
+            1,
+            1.0,
+            current_resolved,
+            current_gpu_resolved,
+            volume,
+        ))
 
-    sc_cost = scoped_report.total_cost_per_request
-    sc_saved = current_resolved - sc_cost
-    sc_pct = (sc_saved / current_resolved * 100.0) if current_resolved > 0 else 0.0
-    rows.append({
-        "label": "Reframed + Single-Product KB" if assessment["status"] == "INCOMPLETE" else "Current + Single-Product KB",
-        "in_tok": scoped_report.total_prompt_tokens,
-        "out_tok": scoped_report.expected_output_tokens,
-        "turns": 1,
-        "resolved_cost": sc_cost,
-        "monthly_cost": sc_cost * volume,
-        "saved_pct": sc_pct,
-        "monthly_saved": sc_saved * volume,
-    })
+    rows.append(_build_scenario_row(
+        "Reframed + Single-Product KB" if assessment["status"] == "INCOMPLETE" else "Current + Single-Product KB",
+        scoped_report,
+        1,
+        1.0,
+        current_resolved,
+        current_gpu_resolved,
+        volume,
+    ))
     return rows
 
 
@@ -700,73 +749,113 @@ def format_full_report(
     sep_heavy = "=" * w
     sep_light = "-" * w
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    current_gpu_resolved = report.gpu_cost_per_request * assessment["retry_multiplier"]
+    resolved_gpu_sec = report.estimated_gpu_seconds * assessment["retry_multiplier"]
     baseline_out = guidance["reframed_report"].expected_output_tokens
+
+    is_live = report.measurement_mode == "live"
+    mode_badge = "LIVE GPU MEASURED" if is_live else "ESTIMATED"
+    time_lbl = "Meas. GPU Compute Time" if is_live else "Est. GPU Compute Time "
+    cost_lbl = "Meas. GPU Cost / Call " if is_live else "GPU Cost / Single Call"
+    out_lbl = "Measured Output       " if is_live else "Expected Output       "
 
     lines: List[str] = [
         "",
         sep_heavy,
-        f"PROMPT COST VERIFICATION REPORT (Run #{run_number})".center(w),
+        f"PROMPT COST VERIFICATION REPORT (Run #{run_number} - {mode_badge})".center(w),
         sep_heavy,
         f"Generated : {timestamp:<24} Model   : {report.model}",
         f"Volume    : {volume:,} calls / month".ljust(36) + f"Status  : {assessment['status']} (~{assessment['estimated_turns']} turn(s))",
+        f"GPU       : {report.gpu_type} (${report.gpu_hourly_cost_usd:.2f}/hr) [{mode_badge}]",
+    ]
+    if is_live and report.live_metrics:
+        lm = report.live_metrics
+        tok_s = f" | {lm['decode_tok_s']} tok/s" if lm.get("decode_tok_s") else ""
+        nvml = (
+            f" | NVML util={lm['gpu_util_mean']}% VRAM={lm['gpu_mem_max_mb']}MB"
+            if lm.get("gpu_util_mean") is not None
+            else ""
+        )
+        lines.append(f"Live Run  : {lm.get('endpoint', '')} (served: {lm.get('served_model', report.model)}{tok_s}{nvml})")
+    lines.extend([
         f"Query     : \"{query}\"",
         sep_light,
         "",
         "1. EXECUTIVE SUMMARY",
         sep_light,
         f"  Total Prompt Tokens   : {report.total_prompt_tokens:,} tok",
-        f"  Expected Output       : {report.expected_output_tokens:,} tok (baseline: {baseline_out:,} tok)",
-        f"  Cost per Single Call  : ${report.total_cost_per_request:.6f} USD "
+        f"  {out_lbl}: {report.expected_output_tokens:,} tok (baseline: {baseline_out:,} tok)",
+        f"  API Cost / Single Call: ${report.total_cost_per_request:.6f} USD "
         f"(Input: ${report.input_cost_per_request:.6f}, Output: ${report.output_cost_per_request:.6f})",
-    ]
+    ])
     if assessment["retry_multiplier"] > 1.0:
         retry_overhead = current_resolved - report.total_cost_per_request
         lines.append(
-            f"  Est. Resolved Cost    : ${current_resolved:.6f} USD / query "
+            f"  Est. Resolved API Cost: ${current_resolved:.6f} USD / query "
             f"(~{assessment['estimated_turns']} turns; +${retry_overhead * volume:,.2f}/mo overhead)"
         )
     else:
-        lines.append(f"  Est. Resolved Cost    : ${current_resolved:.6f} USD / query (1 turn; no retry overhead)")
-    lines.append(f"  Est. Prefill Latency  : {report.estimated_prefill_ms:.1f} ms")
+        lines.append(f"  Est. Resolved API Cost: ${current_resolved:.6f} USD / query (1 turn; no retry overhead)")
+    lines.extend([
+        f"  {time_lbl}: {report.estimated_gpu_seconds:.4f} s / call "
+        f"(Prefill: {report.estimated_prefill_ms:.1f} ms + Decode: {report.estimated_decode_ms:.1f} ms)",
+        f"  {cost_lbl}: ${report.gpu_cost_per_request:.6f} USD "
+        f"(Prefill: ${report.gpu_input_cost_per_request:.7f}, Decode: ${report.gpu_output_cost_per_request:.6f}) | Energy: {report.estimated_energy_j:.1f} J",
+        f"  Est. Resolved GPU Cost: ${current_gpu_resolved:.6f} USD / query "
+        f"({resolved_gpu_sec:.4f} gpu-s; ${current_gpu_resolved * volume:,.2f}/mo at {volume:,} calls)",
+    ])
+    if is_live and report.live_metrics.get("output_preview"):
+        preview = report.live_metrics["output_preview"].replace("\n", " ").strip()
+        lines.append(f"  Live Output Preview   : {textwrap.shorten(preview, width=100, placeholder='...')}")
 
     lines.extend([
         "",
         "2. SEGMENT TOKEN & COST BREAKDOWN",
         sep_light,
-        f"  {'Segment':<16} {'Tokens':>8} {'Share %':>10} {'Cost / Req':>15} {f'Monthly ({volume:,})':>18}",
-        "  " + "-" * 72,
+        f"  {'Segment':<14} {'Tokens':>7} {'Share %':>8} {'API $/Req':>13} {'GPU ms':>10} {'GPU $/Req':>13} {f'API Mo ({volume:,})':>15}",
+        "  " + "-" * 86,
     ])
     for seg, count in report.tokens_by_segment.items():
         if count > 0:
             pct = report.percentages_by_segment.get(seg, 0.0)
             cost = report.cost_by_segment.get(seg, 0.0)
-            lines.append(f"  {seg:<16} {count:>8,} {pct:>9.1f}% ${cost:>14.6f} ${cost * volume:>17.2f}")
+            gms = report.gpu_ms_by_segment.get(seg, 0.0)
+            gcost = report.gpu_cost_by_segment.get(seg, 0.0)
+            lines.append(
+                f"  {seg:<14} {count:>7,} {pct:>7.1f}% ${cost:>12.6f} {gms:>9.2f} ${gcost:>12.7f} ${cost * volume:>14.2f}"
+            )
     lines.extend([
-        "  " + "-" * 72,
-        f"  {'TOTAL (Input)':<16} {report.total_prompt_tokens:>8,} {'100.0%':>10} "
-        f"${report.input_cost_per_request:>14.6f} ${report.input_cost_per_request * volume:>17.2f}",
-        f"  {'Output (Est.)':<16} {report.expected_output_tokens:>8,} {'-':>10} "
-        f"${report.output_cost_per_request:>14.6f} ${report.output_cost_per_request * volume:>17.2f}",
+        "  " + "-" * 86,
+        f"  {'TOTAL (Input)':<14} {report.total_prompt_tokens:>7,} {'100.0%':>8} "
+        f"${report.input_cost_per_request:>12.6f} {report.estimated_prefill_ms:>9.2f} "
+        f"${report.gpu_input_cost_per_request:>12.7f} ${report.input_cost_per_request * volume:>14.2f}",
+        f"  {'Output (Est.)':<14} {report.expected_output_tokens:>7,} {'-':>8} "
+        f"${report.output_cost_per_request:>12.6f} {report.estimated_decode_ms:>9.1f} "
+        f"${report.gpu_output_cost_per_request:>12.6f} ${report.output_cost_per_request * volume:>14.2f}",
     ])
 
     proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
     has_retry = assessment["retry_multiplier"] > 1.0
     lines.extend([
         "",
-        "3. MONTHLY VOLUME PROJECTIONS",
+        "3. MONTHLY VOLUME PROJECTIONS (API & GPU)",
         sep_light,
     ])
     if has_retry:
-        resolved_hdr = f"Resolved (~{assessment['estimated_turns']} turns)"
-        lines.append(f"  {'Monthly Volume':<24} {'Single-Call Cost':>20} {resolved_hdr:>24}")
-        lines.append("  " + "-" * 72)
-        for label, _, single, resolved in proj_rows:
-            lines.append(f"  {label:<24} ${single:>19,.2f} ${resolved:>23,.2f}")
+        resolved_hdr = f"API Resolved ({assessment['estimated_turns']}t)"
+        lines.append(f"  {'Monthly Volume':<22} {'API 1-Call':>12} {resolved_hdr:>16} {'GPU Hours':>12} {'GPU Cost':>14}")
+        lines.append("  " + "-" * 80)
+        for label, count, single, resolved in proj_rows:
+            gpu_hrs = (report.estimated_gpu_seconds * assessment["retry_multiplier"] * count) / 3600.0
+            gpu_mo = report.gpu_cost_per_request * assessment["retry_multiplier"] * count
+            lines.append(f"  {label:<22} ${single:>11,.2f} ${resolved:>15,.2f} {gpu_hrs:>11,.1f}h ${gpu_mo:>13,.2f}")
     else:
-        lines.append(f"  {'Monthly Volume':<24} {'Projected Cost':>20}")
-        lines.append("  " + "-" * 48)
-        for label, _, single, _ in proj_rows:
-            lines.append(f"  {label:<24} ${single:>19,.2f}")
+        lines.append(f"  {'Monthly Volume':<22} {'API Cost':>14} {'GPU Hours':>14} {'GPU Cost':>14}")
+        lines.append("  " + "-" * 68)
+        for label, count, single, _ in proj_rows:
+            gpu_hrs = (report.estimated_gpu_seconds * count) / 3600.0
+            gpu_mo = report.gpu_cost_per_request * count
+            lines.append(f"  {label:<22} ${single:>13,.2f} {gpu_hrs:>13,.1f}h ${gpu_mo:>13,.2f}")
 
     if "checks" in assessment:
         checks = assessment["checks"]
@@ -826,14 +915,16 @@ def format_full_report(
 
     lines.extend([
         "",
-        f"  {'Scenario':<29} {'In':>5} {'Out':>5} {'Turns':>5} {'Resolved/Q':>12} {f'Mo ({volume:,})':>12} {'Savings':>12}",
+        f"  {'Scenario':<29} {'In/Out':>9} {'Turns':>5} {'API Mo':>10} {'GPU-s':>8} {'GPU Mo':>10} {'GPU Sav':>9}",
         "  " + "-" * 86,
     ])
     for row in scenario_rows:
-        sav_str = f"-{row['saved_pct']:.1f}%" if row["saved_pct"] > 0 else "-"
+        sav_str = f"-{row['gpu_saved_pct']:.1f}%" if row["gpu_saved_pct"] > 0 else "-"
+        io_str = f"{row['in_tok']}/{row['out_tok']}"
         lines.append(
-            f"  {row['label']:<29} {row['in_tok']:>5,} {row['out_tok']:>5,} {row['turns']:>5} "
-            f"${row['resolved_cost']:>11.6f} ${row['monthly_cost']:>11.2f} {sav_str:>12}"
+            f"  {row['label']:<29} {io_str:>9} {row['turns']:>5} "
+            f"${row['monthly_cost']:>9.2f} {row['resolved_gpu_sec']:>7.3f}s "
+            f"${row['monthly_gpu_cost']:>9.2f} {sav_str:>9}"
         )
 
     lines.extend([
@@ -844,11 +935,30 @@ def format_full_report(
     for insight in report.savings_insights:
         lines.append(f"  * {insight}")
     best_row = scenario_rows[-1]
-    if best_row["monthly_saved"] > 0:
+    if best_row["monthly_saved"] > 0 or best_row["monthly_gpu_saved"] > 0:
         lines.append(
-            f"  * Applying the top optimization saves ${best_row['monthly_saved']:,.2f}/mo "
-            f"(-{best_row['saved_pct']:.1f}%) at {volume:,} calls/month."
+            f"  * Applying the top optimization saves ${best_row['monthly_saved']:,.2f}/mo API (-{best_row['saved_pct']:.1f}%) "
+            f"and ${best_row['monthly_gpu_saved']:,.2f}/mo GPU (-{best_row['gpu_saved_pct']:.1f}%) at {volume:,} calls/month."
         )
+
+    if report.gpu_cost_comparison:
+        mult = assessment["retry_multiplier"]
+        lines.extend([
+            "",
+            f"7. GPU HARDWARE COST & LATENCY COMPARISON ({assessment['estimated_turns']} turn(s) @ {volume:,}/mo)",
+            sep_light,
+            f"  {'GPU Hardware':<20} {'$/hr':>6} {'Prefill':>8} {'Decode':>9} {'GPU-s':>8} {'GPU $/Call':>11} {'Mo Hrs':>8} {'GPU $/Mo':>10}",
+            "  " + "-" * 86,
+        ])
+        for g in report.gpu_cost_comparison:
+            res_sec = g["gpu_seconds"] * mult
+            res_call = g["gpu_cost_per_request_usd"] * mult
+            mo_hrs = (res_sec * volume) / 3600.0
+            mo_cost = res_call * volume
+            lines.append(
+                f"  {g['gpu_type']:<20} ${g['hourly_cost_usd']:>5.2f} {g['prefill_ms']:>6.1f}ms {g['decode_ms']:>7.1f}ms "
+                f"{res_sec:>7.3f}s ${res_call:>10.6f} {mo_hrs:>7.1f}h ${mo_cost:>9.2f}"
+            )
     lines.append(sep_heavy)
     return "\n".join(lines)
 
@@ -864,15 +974,20 @@ def format_markdown_report(
 ) -> str:
     """Formats the same verification report as clean Markdown for file export."""
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    current_gpu_resolved = report.gpu_cost_per_request * assessment["retry_multiplier"]
+    resolved_gpu_sec = report.estimated_gpu_seconds * assessment["retry_multiplier"]
     baseline_out = guidance["reframed_report"].expected_output_tokens
     proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
     scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
 
+    is_live = report.measurement_mode == "live"
+    mode_badge = "LIVE GPU MEASURED" if is_live else "ESTIMATED"
     lines: List[str] = [
-        f"# Prompt Cost Verification Report (Run #{run_number})",
+        f"# Prompt Cost Verification Report (Run #{run_number} — {mode_badge})",
         "",
         f"- **Generated:** {timestamp}",
         f"- **Model:** `{report.model}`",
+        f"- **GPU Hardware:** `{report.gpu_type}` (${report.gpu_hourly_cost_usd:.2f}/hr) — `{mode_badge}`",
         f"- **Monthly Volume:** {volume:,} calls",
         f"- **Query Status:** `{assessment['status']}` (~{assessment['estimated_turns']} turn(s))",
         f"- **Query:** {query}",
@@ -880,42 +995,52 @@ def format_markdown_report(
         "## 1. Executive Summary",
         "",
         f"- **Total Prompt Tokens:** {report.total_prompt_tokens:,}",
-        f"- **Expected Output Tokens:** {report.expected_output_tokens:,} (baseline: {baseline_out:,})",
-        f"- **Cost per Single Call:** ${report.total_cost_per_request:.6f} USD (Input: ${report.input_cost_per_request:.6f}, Output: ${report.output_cost_per_request:.6f})",
-        f"- **Estimated Resolved Cost / Query:** ${current_resolved:.6f} USD",
-        f"- **Estimated Prefill Latency:** {report.estimated_prefill_ms:.1f} ms",
+        f"- **{'Measured' if is_live else 'Expected'} Output Tokens:** {report.expected_output_tokens:,} (baseline: {baseline_out:,})",
+        f"- **API Cost per Single Call:** ${report.total_cost_per_request:.6f} USD (Input: ${report.input_cost_per_request:.6f}, Output: ${report.output_cost_per_request:.6f})",
+        f"- **Estimated Resolved API Cost / Query:** ${current_resolved:.6f} USD",
+        f"- **{'Measured' if is_live else 'Estimated'} GPU Compute Time:** {report.estimated_gpu_seconds:.4f} s/call (Prefill: {report.estimated_prefill_ms:.1f} ms + Decode: {report.estimated_decode_ms:.1f} ms)",
+        f"- **{'Measured' if is_live else 'Estimated'} GPU Cost / Single Call:** ${report.gpu_cost_per_request:.6f} USD (Prefill: ${report.gpu_input_cost_per_request:.7f}, Decode: ${report.gpu_output_cost_per_request:.6f})",
+        f"- **Estimated Resolved GPU Cost / Query:** ${current_gpu_resolved:.6f} USD ({resolved_gpu_sec:.4f} gpu-s; Energy: {report.estimated_energy_j:.1f} J/call)",
         "",
         "## 2. Segment Token & Cost Breakdown",
         "",
-        f"| Segment | Tokens | Share % | Cost / Req | Monthly ({volume:,} calls) |",
-        "|---|---:|---:|---:|---:|",
+        f"| Segment | Tokens | Share % | API $/Req | GPU Time (ms) | GPU $/Req | API Monthly ({volume:,}) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for seg, count in report.tokens_by_segment.items():
         if count > 0:
             pct = report.percentages_by_segment.get(seg, 0.0)
             cost = report.cost_by_segment.get(seg, 0.0)
-            lines.append(f"| `{seg}` | {count:,} | {pct:.1f}% | ${cost:.6f} | ${cost * volume:.2f} |")
+            gms = report.gpu_ms_by_segment.get(seg, 0.0)
+            gcost = report.gpu_cost_by_segment.get(seg, 0.0)
+            lines.append(
+                f"| `{seg}` | {count:,} | {pct:.1f}% | ${cost:.6f} | {gms:.2f} | ${gcost:.7f} | ${cost * volume:.2f} |"
+            )
     lines.append(
         f"| **TOTAL (Input)** | **{report.total_prompt_tokens:,}** | **100.0%** | "
-        f"**${report.input_cost_per_request:.6f}** | **${report.input_cost_per_request * volume:.2f}** |"
+        f"**${report.input_cost_per_request:.6f}** | **{report.estimated_prefill_ms:.2f}** | "
+        f"**${report.gpu_input_cost_per_request:.7f}** | **${report.input_cost_per_request * volume:.2f}** |"
     )
     lines.append(
         f"| Output (Est.) | {report.expected_output_tokens:,} | - | "
-        f"${report.output_cost_per_request:.6f} | ${report.output_cost_per_request * volume:.2f} |"
+        f"${report.output_cost_per_request:.6f} | {report.estimated_decode_ms:.1f} | "
+        f"${report.gpu_output_cost_per_request:.6f} | ${report.output_cost_per_request * volume:.2f} |"
     )
 
     lines.extend([
         "",
-        "## 3. Monthly Volume Projections",
+        "## 3. Monthly Volume Projections (API & GPU)",
         "",
-        "| Monthly Volume | Single-Call Cost | Resolved Cost |" if assessment["retry_multiplier"] > 1.0 else "| Monthly Volume | Projected Cost |",
-        "|---|---:|---:|" if assessment["retry_multiplier"] > 1.0 else "|---|---:|",
+        "| Monthly Volume | API Single-Call | API Resolved | GPU Hours | GPU Cost |" if assessment["retry_multiplier"] > 1.0 else "| Monthly Volume | API Cost | GPU Hours | GPU Cost |",
+        "|---|---:|---:|---:|---:|" if assessment["retry_multiplier"] > 1.0 else "|---|---:|---:|---:|",
     ])
-    for label, _, single, resolved in proj_rows:
+    for label, count, single, resolved in proj_rows:
+        gpu_hrs = (report.estimated_gpu_seconds * assessment["retry_multiplier"] * count) / 3600.0
+        gpu_mo = report.gpu_cost_per_request * assessment["retry_multiplier"] * count
         if assessment["retry_multiplier"] > 1.0:
-            lines.append(f"| {label} | ${single:,.2f} | ${resolved:,.2f} |")
+            lines.append(f"| {label} | ${single:,.2f} | ${resolved:,.2f} | {gpu_hrs:,.1f}h | ${gpu_mo:,.2f} |")
         else:
-            lines.append(f"| {label} | ${single:,.2f} |")
+            lines.append(f"| {label} | ${single:,.2f} | {gpu_hrs:,.1f}h | ${gpu_mo:,.2f} |")
 
     md_sec4 = assessment.get("section4_title", "4. QUERY COMPLETENESS & MISSING COST DRIVERS")
     md_sec4_title = md_sec4.split(". ", 1)[1].title() if ". " in md_sec4 else md_sec4
@@ -954,24 +1079,44 @@ def format_markdown_report(
         ])
     lines.extend([
         "",
-        f"| Scenario | Input Tok | Output Tok | Turns | Resolved / Query | Monthly ({volume:,}) | Savings |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        f"| Scenario | Input Tok | Output Tok | Turns | API Monthly ({volume:,}) | GPU-s / Q | GPU Monthly ({volume:,}) | GPU Savings |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for row in scenario_rows:
-        sav = f"-{row['saved_pct']:.1f}% (${row['monthly_saved']:,.2f}/mo)" if row["saved_pct"] > 0 else "-"
+        sav = f"-{row['gpu_saved_pct']:.1f}% (${row['monthly_gpu_saved']:,.2f}/mo)" if row["gpu_saved_pct"] > 0 else "-"
         lines.append(
             f"| {row['label']} | {row['in_tok']:,} | {row['out_tok']:,} | {row['turns']} | "
-            f"${row['resolved_cost']:.6f} | ${row['monthly_cost']:.2f} | {sav} |"
+            f"${row['monthly_cost']:.2f} | {row['resolved_gpu_sec']:.3f}s | ${row['monthly_gpu_cost']:.2f} | {sav} |"
         )
 
     lines.extend(["", "## 6. Optimization Insights", ""])
     for insight in report.savings_insights:
         lines.append(f"- {insight}")
     best_row = scenario_rows[-1]
-    if best_row["monthly_saved"] > 0:
+    if best_row["monthly_saved"] > 0 or best_row["monthly_gpu_saved"] > 0:
         lines.append(
-            f"- Applying the top optimization saves **${best_row['monthly_saved']:,.2f}/mo (-{best_row['saved_pct']:.1f}%)** at {volume:,} calls/month."
+            f"- Applying the top optimization saves **${best_row['monthly_saved']:,.2f}/mo API (-{best_row['saved_pct']:.1f}%)** "
+            f"and **${best_row['monthly_gpu_saved']:,.2f}/mo GPU (-{best_row['gpu_saved_pct']:.1f}%)** at {volume:,} calls/month."
         )
+
+    if report.gpu_cost_comparison:
+        mult = assessment["retry_multiplier"]
+        lines.extend([
+            "",
+            f"## 7. GPU Hardware Cost & Latency Comparison ({assessment['estimated_turns']} turn(s) @ {volume:,}/mo)",
+            "",
+            "| GPU Hardware | $/hr | Prefill | Decode | GPU-s / Q | GPU $/Call | Monthly Hrs | Monthly GPU Cost |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for g in report.gpu_cost_comparison:
+            res_sec = g["gpu_seconds"] * mult
+            res_call = g["gpu_cost_per_request_usd"] * mult
+            mo_hrs = (res_sec * volume) / 3600.0
+            mo_cost = res_call * volume
+            lines.append(
+                f"| {g['gpu_type']} | ${g['hourly_cost_usd']:.2f} | {g['prefill_ms']:.1f} ms | "
+                f"{g['decode_ms']:.1f} ms | {res_sec:.3f} s | ${res_call:.6f} | {mo_hrs:,.1f}h | ${mo_cost:,.2f} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1000,9 +1145,10 @@ def _style_pdf_table(tbl, header_bg: str = "#1E293B", zebra_bg: str = "#F8FAFC",
 class _PdfFlow:
     """Tracks vertical cursor across 8.5x11 PDF pages so boxes, tables, and charts never overlap."""
 
-    def __init__(self, run_number: int, model: str, volume: int, timestamp: str):
+    def __init__(self, run_number: int, model: str, gpu_label: str, volume: int, timestamp: str):
         self.run_number = run_number
         self.model = model
+        self.gpu_label = gpu_label
         self.volume = volume
         self.timestamp = timestamp
         self.pages: List[plt.Figure] = []
@@ -1023,8 +1169,8 @@ class _PdfFlow:
             fig.text(0.068, 0.943, "PROMPT COST VERIFICATION REPORT", color="#FFFFFF", fontsize=14, fontweight="bold")
             fig.text(
                 0.068, 0.917,
-                f"Run #{self.run_number}   |   Generated: {self.timestamp}   |   Model: {self.model}   |   Target Volume: {self.volume:,} calls/mo",
-                color="#CBD5E1", fontsize=8.5,
+                f"Run #{self.run_number}  |  {self.timestamp}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  {self.volume:,} calls/mo",
+                color="#CBD5E1", fontsize=7.8,
             )
             self.y = 0.888
         else:
@@ -1036,8 +1182,8 @@ class _PdfFlow:
             fig.text(0.068, 0.946, banner_title, color="#FFFFFF", fontsize=12.5, fontweight="bold")
             fig.text(
                 0.068, 0.925,
-                f"Run #{self.run_number}  |  Model: {self.model}  |  Generated: {self.timestamp}",
-                color="#CBD5E1", fontsize=8.5,
+                f"Run #{self.run_number}  |  Model: {self.model}  |  GPU: {self.gpu_label}  |  Generated: {self.timestamp}",
+                color="#CBD5E1", fontsize=8.0,
             )
             self.y = 0.898
 
@@ -1073,13 +1219,18 @@ def generate_pdf_report(
     """Generates a reactive multi-page PDF cost verification & reframing report sized to its content."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     current_resolved = report.total_cost_per_request * assessment["retry_multiplier"]
+    current_gpu_resolved = report.gpu_cost_per_request * assessment["retry_multiplier"]
+    resolved_gpu_sec = report.estimated_gpu_seconds * assessment["retry_multiplier"]
     baseline_out = guidance["reframed_report"].expected_output_tokens
     proj_rows = _collect_projection_rows(report, volume, assessment["retry_multiplier"])
     scenario_rows = _collect_scenario_rows(report, assessment, guidance, volume)
     active_segs = [(seg, count) for seg, count in report.tokens_by_segment.items() if count > 0]
     is_complete = assessment["status"] == "COMPLETE"
+    is_live = report.measurement_mode == "live"
+    mode_tag = "LIVE GPU" if is_live else "ESTIMATED"
+    gpu_label = f"{report.gpu_type} (${report.gpu_hourly_cost_usd:.2f}/hr, {mode_tag})"
 
-    flow = _PdfFlow(run_number, report.model, volume, timestamp)
+    flow = _PdfFlow(run_number, report.model, gpu_label, volume, timestamp)
     flow.new_page()
 
     # User query card (height scales with wrapped query line count)
@@ -1102,29 +1253,56 @@ def generate_pdf_report(
     flow.fig.text(0.835, flow.y - 0.016, f"{assessment['status']} (~{assessment['estimated_turns']} turn(s))",
                   color=badge_fg, fontsize=7.5, fontweight="bold", ha="center", va="center")
     flow.fig.text(0.065, flow.y - 0.036, wrapped_query, color="#0F172A", fontsize=9, va="top", linespacing=1.3)
-    flow.y = q_bottom - 0.018
+    flow.y = q_bottom - 0.016
 
-    # 1. Executive Summary KPI cards
-    kpi_h = 0.072
-    flow.section_heading("1. EXECUTIVE SUMMARY", needed_body_h=kpi_h)
-    kpis = [
-        ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
-        ("EXPECTED OUTPUT", f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
-        ("SINGLE-CALL COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
-        ("RESOLVED COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+    # 1. Executive Summary KPI cards (Row 1: Token & API Pricing, Row 2: GPU Compute Cost)
+    kpi_h = 0.062
+    kpi_gap = 0.010
+    target_gpu_hrs = (resolved_gpu_sec * volume) / 3600.0
+    flow.section_heading("1. EXECUTIVE SUMMARY (API TOKEN & GPU COMPUTE COST)", needed_body_h=2 * kpi_h + kpi_gap)
+    out_kpi_label = "MEASURED OUTPUT" if is_live else "EXPECTED OUTPUT"
+    gpu_time_sub = (
+        f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec (live)"
+        if is_live
+        else f"{report.estimated_prefill_ms:.1f}ms pre + {report.estimated_decode_ms:.0f}ms dec"
+    )
+    kpi_rows = [
+        (
+            "#F8FAFC", "#CBD5E1",
+            [
+                ("PROMPT TOKENS", f"{report.total_prompt_tokens:,}", "input tokens"),
+                (out_kpi_label, f"{report.expected_output_tokens:,}", f"baseline: {baseline_out:,} tok"),
+                ("SINGLE-CALL API COST", f"${report.total_cost_per_request:.6f}", f"{report.estimated_prefill_ms:.1f} ms prefill"),
+                ("RESOLVED API COST", f"${current_resolved:.6f}", f"{assessment['estimated_turns']} turn(s) est."),
+            ],
+        ),
+        (
+            "#F0F9FF", "#7DD3FC",
+            [
+                ("GPU COMPUTE TIME", f"{report.estimated_gpu_seconds:.3f} s", gpu_time_sub),
+                ("SINGLE-CALL GPU COST", f"${report.gpu_cost_per_request:.6f}",
+                 f"{report.gpu_key.upper()} @ ${report.gpu_hourly_cost_usd:.2f}/hr ({mode_tag})"),
+                ("RESOLVED GPU COST", f"${current_gpu_resolved:.6f}",
+                 f"{resolved_gpu_sec:.3f} gpu-s ({assessment['estimated_turns']}t)"),
+                ("GPU ENERGY & HOURS", f"{report.estimated_energy_j:.1f} J",
+                 f"{target_gpu_hrs:.1f} GPU-hrs/mo @ {volume:,}"),
+            ],
+        ),
     ]
     card_w = 0.213
-    kpi_bottom = flow.y - kpi_h
-    for idx, (label, val, sub) in enumerate(kpis):
-        x0 = 0.05 + idx * (card_w + 0.016)
-        flow.fig.add_artist(FancyBboxPatch(
-            (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
-            facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.8, transform=flow.fig.transFigure,
-        ))
-        flow.fig.text(x0 + 0.012, kpi_bottom + 0.057, label, color="#64748B", fontsize=7.5, fontweight="bold")
-        flow.fig.text(x0 + 0.012, kpi_bottom + 0.028, val, color="#0F172A", fontsize=12.5, fontweight="bold")
-        flow.fig.text(x0 + 0.012, kpi_bottom + 0.008, sub, color="#475569", fontsize=7.5)
-    flow.y = kpi_bottom - 0.018
+    for row_bg, row_bd, kpis in kpi_rows:
+        kpi_bottom = flow.y - kpi_h
+        for idx, (label, val, sub) in enumerate(kpis):
+            x0 = 0.05 + idx * (card_w + 0.016)
+            flow.fig.add_artist(FancyBboxPatch(
+                (x0, kpi_bottom), card_w, kpi_h, boxstyle="round,pad=0.003,rounding_size=0.008",
+                facecolor=row_bg, edgecolor=row_bd, linewidth=0.8, transform=flow.fig.transFigure,
+            ))
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.049, label, color="#475569", fontsize=7.0, fontweight="bold")
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.023, val, color="#0F172A", fontsize=11.8, fontweight="bold")
+            flow.fig.text(x0 + 0.011, kpi_bottom + 0.006, sub, color="#475569", fontsize=7.0)
+        flow.y = kpi_bottom - kpi_gap
+    flow.y -= 0.006
 
     # 2. Segment Token & Cost Breakdown (height scales with active segments)
     seg_table_rows = [
@@ -1133,6 +1311,7 @@ def generate_pdf_report(
             f"{count:,}",
             f"{report.percentages_by_segment.get(seg, 0.0):.1f}%",
             f"${report.cost_by_segment.get(seg, 0.0):.6f}",
+            f"{report.gpu_ms_by_segment.get(seg, 0.0):.2f}ms",
             f"${report.cost_by_segment.get(seg, 0.0) * volume:.2f}",
         ]
         for seg, count in active_segs
@@ -1142,6 +1321,7 @@ def generate_pdf_report(
         f"{report.total_prompt_tokens:,}",
         "100.0%",
         f"${report.input_cost_per_request:.6f}",
+        f"{report.estimated_prefill_ms:.2f}ms",
         f"${report.input_cost_per_request * volume:.2f}",
     ])
     seg_table_rows.append([
@@ -1149,51 +1329,55 @@ def generate_pdf_report(
         f"{report.expected_output_tokens:,}",
         "-",
         f"${report.output_cost_per_request:.6f}",
+        f"{report.estimated_decode_ms:.0f}ms",
         f"${report.output_cost_per_request * volume:.2f}",
     ])
-    seg_h = max(0.20, (len(seg_table_rows) + 1) * 0.027 + 0.02)
-    flow.section_heading("2. SEGMENT TOKEN & COST BREAKDOWN", needed_body_h=seg_h)
+    seg_h = max(0.19, (len(seg_table_rows) + 1) * 0.025 + 0.018)
+    flow.section_heading("2. SEGMENT TOKEN, API COST & GPU TIME BREAKDOWN", needed_body_h=seg_h)
     seg_bottom = flow.y - seg_h
 
-    ax_tbl = flow.fig.add_axes([0.05, seg_bottom, 0.475, seg_h])
+    ax_tbl = flow.fig.add_axes([0.05, seg_bottom, 0.525, seg_h])
     ax_tbl.axis("off")
     seg_tbl = ax_tbl.table(
         cellText=seg_table_rows,
-        colLabels=["Segment", "Tokens", "Share %", "Cost / Req", f"Mo ({volume:,})"],
-        colWidths=[0.28, 0.14, 0.16, 0.22, 0.20],
+        colLabels=["Segment", "Tokens", "Share", "API / Req", "GPU ms", f"API Mo"],
+        colWidths=[0.24, 0.12, 0.13, 0.19, 0.16, 0.16],
         loc="upper center",
         cellLoc="right",
     )
     for r in range(len(seg_table_rows) + 1):
         seg_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(seg_tbl, bold_last=True, font_size=7.8)
-    seg_tbl.scale(1.0, 1.32)
+    _style_pdf_table(seg_tbl, bold_last=True, font_size=7.4)
+    seg_tbl.scale(1.0, 1.28)
 
-    bar_pad_b = 0.042
-    ax_bar = flow.fig.add_axes([0.645, seg_bottom + bar_pad_b, 0.305, max(0.14, seg_h - bar_pad_b - 0.01)])
+    bar_pad_b = 0.040
+    ax_bar = flow.fig.add_axes([0.665, seg_bottom + bar_pad_b, 0.285, max(0.13, seg_h - bar_pad_b - 0.01)])
     seg_names = [s for s, _ in reversed(active_segs)]
     seg_pcts = [report.percentages_by_segment.get(s, 0.0) for s in seg_names]
     seg_counts = [c for _, c in reversed(active_segs)]
     colors = ["#D97706" if (s == "retrieved" and p >= 40.0) else "#2563EB" for s, p in zip(seg_names, seg_pcts)]
     bars = ax_bar.barh(seg_names, seg_pcts, color=colors, height=0.6)
-    ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.40)
-    ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=8, color="#334155")
-    ax_bar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    ax_bar.set_xlim(0, max(seg_pcts or [10]) * 1.42)
+    ax_bar.set_xlabel("Prompt Token Share (%)", fontsize=7.8, color="#334155")
+    ax_bar.tick_params(axis="both", labelsize=7.3, colors="#334155")
     ax_bar.spines["top"].set_visible(False)
     ax_bar.spines["right"].set_visible(False)
     ax_bar.grid(axis="x", linestyle="--", alpha=0.35)
     for bar, cnt, pct in zip(bars, seg_counts, seg_pcts):
         ax_bar.text(bar.get_width() + max(seg_pcts or [10]) * 0.02, bar.get_y() + bar.get_height() / 2,
-                    f"{cnt} ({pct:.1f}%)", va="center", fontsize=7, color="#0F172A")
-    flow.y = seg_bottom - 0.018
+                    f"{cnt} ({pct:.1f}%)", va="center", fontsize=6.8, color="#0F172A")
+    flow.y = seg_bottom - 0.015
 
-    # 3. Monthly Volume Projections
+    # 3. Monthly Volume Projections (API + GPU)
     has_retry = assessment["retry_multiplier"] > 1.0
-    proj_headers = ["Monthly Volume", "Input Cost", "Output Cost", "Single-Call Total"]
+    proj_headers = ["Monthly Volume", "API Input", "API Output", "API 1-Call"]
     if has_retry:
-        proj_headers.append(f"Resolved (~{assessment['estimated_turns']} turns)")
+        proj_headers.append(f"API ({assessment['estimated_turns']}t)")
+    proj_headers.extend(["GPU Hours", f"GPU $ ({report.gpu_key.upper()})"])
     proj_cells = []
     for label, count, single, resolved in proj_rows:
+        gpu_hrs = (report.estimated_gpu_seconds * assessment["retry_multiplier"] * count) / 3600.0
+        gpu_mo = report.gpu_cost_per_request * assessment["retry_multiplier"] * count
         row = [
             label,
             f"${report.input_cost_per_request * count:,.2f}",
@@ -1202,17 +1386,25 @@ def generate_pdf_report(
         ]
         if has_retry:
             row.append(f"${resolved:,.2f}")
+        row.extend([f"{gpu_hrs:,.1f}h", f"${gpu_mo:,.2f}"])
         proj_cells.append(row)
-    proj_h = (len(proj_cells) + 1) * 0.029 + 0.02
-    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS", needed_body_h=proj_h)
+    proj_h = (len(proj_cells) + 1) * 0.027 + 0.016
+    flow.section_heading("3. MONTHLY VOLUME PROJECTIONS (API & GPU)", needed_body_h=proj_h)
     proj_bottom = flow.y - proj_h
     ax_proj = flow.fig.add_axes([0.05, proj_bottom, 0.90, proj_h])
     ax_proj.axis("off")
-    proj_tbl = ax_proj.table(cellText=proj_cells, colLabels=proj_headers, loc="upper center", cellLoc="right")
+    proj_widths = [0.22, 0.125, 0.125, 0.13, 0.13, 0.135, 0.135] if has_retry else [0.24, 0.15, 0.15, 0.15, 0.155, 0.155]
+    proj_tbl = ax_proj.table(
+        cellText=proj_cells,
+        colLabels=proj_headers,
+        colWidths=proj_widths,
+        loc="upper center",
+        cellLoc="right",
+    )
     for r in range(len(proj_cells) + 1):
         proj_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(proj_tbl, font_size=8.2)
-    proj_tbl.scale(1.0, 1.42)
+    _style_pdf_table(proj_tbl, font_size=7.8)
+    proj_tbl.scale(1.0, 1.34)
 
     # ---- Start Optimization & Reframing Page ----
     opt_title = guidance.get("pdf_opt_title", "COST OPTIMIZATION & QUESTION REFRAMING ANALYSIS")
@@ -1324,61 +1516,64 @@ def generate_pdf_report(
     comp_cells = [
         [
             r["label"],
-            f"{r['in_tok']:,}",
-            f"{r['out_tok']:,}",
+            f"{r['in_tok']:,}/{r['out_tok']:,}",
             str(r["turns"]),
-            f"${r['resolved_cost']:.6f}",
             f"${r['monthly_cost']:.2f}",
-            f"-{r['saved_pct']:.1f}% (${r['monthly_saved']:,.2f})" if r["saved_pct"] > 0 else "-",
+            f"{r['resolved_gpu_sec']:.2f}s",
+            f"${r['monthly_gpu_cost']:.2f}",
+            f"-{r['gpu_saved_pct']:.1f}%" if r["gpu_saved_pct"] > 0 else "-",
         ]
         for r in scenario_rows
     ]
     comp_tbl = ax_comp.table(
         cellText=comp_cells,
-        colLabels=["Scenario", "In Tok", "Out Tok", "Turns", "Resolved / Q", f"Mo ({volume:,})", "Savings"],
-        colWidths=[0.27, 0.09, 0.09, 0.07, 0.14, 0.13, 0.21],
+        colLabels=["Scenario", "In/Out", "Turns", f"API Mo", "GPU-s/Q", f"GPU Mo", "GPU Sav"],
+        colWidths=[0.29, 0.12, 0.07, 0.13, 0.12, 0.14, 0.13],
         loc="upper center",
         cellLoc="right",
     )
     for r in range(len(comp_cells) + 1):
         comp_tbl[(r, 0)].get_text().set_ha("left")
-    _style_pdf_table(comp_tbl, font_size=7.8)
+    _style_pdf_table(comp_tbl, font_size=7.7)
     comp_tbl.scale(1.0, 1.42)
 
     cbar_bottom = comp_bottom - 0.018 - cbar_h
     ax_cbar = flow.fig.add_axes([0.27, cbar_bottom + 0.025, 0.64, max(0.08, cbar_h - 0.03)])
-    c_labels = [r["label"] for r in reversed(scenario_rows)]
-    c_costs = [r["monthly_cost"] for r in reversed(scenario_rows)]
-    c_saves = [r["saved_pct"] for r in reversed(scenario_rows)]
-    c_colors = []
     rev_rows = list(reversed(scenario_rows))
-    for idx, r in enumerate(rev_rows):
-        if r["saved_pct"] == 0:
-            c_colors.append("#DC2626" if not is_complete else "#64748B")
-        elif idx == 0:
-            c_colors.append("#16A34A")
-        else:
-            c_colors.append("#2563EB")
-    cbars = ax_cbar.barh(c_labels, c_costs, color=c_colors, height=0.55)
-    ax_cbar.set_xlim(0, max(c_costs or [1.0]) * 1.38)
-    ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=8, color="#334155")
-    ax_cbar.tick_params(axis="both", labelsize=7.5, colors="#334155")
+    c_labels = [r["label"] for r in rev_rows]
+    c_api = [r["monthly_cost"] for r in rev_rows]
+    c_gpu = [r["monthly_gpu_cost"] for r in rev_rows]
+    c_gpu_saves = [r["gpu_saved_pct"] for r in rev_rows]
+    y_pos = list(range(len(c_labels)))
+    bar_h = 0.34
+    bars_gpu = ax_cbar.barh([y + bar_h / 2 for y in y_pos], c_gpu, height=bar_h, color="#0284C7", label=f"GPU ({report.gpu_key.upper()})")
+    bars_api = ax_cbar.barh([y - bar_h / 2 for y in y_pos], c_api, height=bar_h, color="#64748B", label="API Tokens")
+    max_x = max(max(c_gpu or [1.0]), max(c_api or [1.0]))
+    ax_cbar.set_yticks(y_pos)
+    ax_cbar.set_yticklabels(c_labels)
+    ax_cbar.set_xlim(0, max_x * 1.42)
+    ax_cbar.set_xlabel(f"Estimated Monthly Cost (USD at {volume:,} queries/mo)", fontsize=7.8, color="#334155")
+    ax_cbar.tick_params(axis="both", labelsize=7.4, colors="#334155")
     ax_cbar.spines["top"].set_visible(False)
     ax_cbar.spines["right"].set_visible(False)
     ax_cbar.grid(axis="x", linestyle="--", alpha=0.35)
-    for bar, cost, sav in zip(cbars, c_costs, c_saves):
+    ax_cbar.legend(loc="lower right", fontsize=7.0, frameon=False)
+    for bar, cost, sav in zip(bars_gpu, c_gpu, c_gpu_saves):
         lbl_txt = f"${cost:.2f}/mo" + (f" (-{sav:.1f}%)" if sav > 0 else "")
-        ax_cbar.text(bar.get_width() + max(c_costs or [1.0]) * 0.02, bar.get_y() + bar.get_height() / 2,
-                     lbl_txt, va="center", fontsize=7.5, fontweight="bold", color="#0F172A")
+        ax_cbar.text(bar.get_width() + max_x * 0.02, bar.get_y() + bar.get_height() / 2,
+                     lbl_txt, va="center", fontsize=7.0, fontweight="bold", color="#0369A1")
+    for bar, cost in zip(bars_api, c_api):
+        ax_cbar.text(bar.get_width() + max_x * 0.02, bar.get_y() + bar.get_height() / 2,
+                     f"${cost:.2f}/mo", va="center", fontsize=6.8, color="#475569")
     flow.y = cbar_bottom - 0.015
 
     # 6. Optimization Insights & Context Summary
     insight_lines: List[str] = list(report.savings_insights)
     best_row = scenario_rows[-1]
-    if best_row["monthly_saved"] > 0:
+    if best_row["monthly_saved"] > 0 or best_row["monthly_gpu_saved"] > 0:
         insight_lines.append(
-            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo "
-            f"(-{best_row['saved_pct']:.1f}%) at {volume:,} queries/month."
+            f"Top Optimization: '{best_row['label']}' saves ${best_row['monthly_saved']:,.2f}/mo API (-{best_row['saved_pct']:.1f}%) "
+            f"and ${best_row['monthly_gpu_saved']:,.2f}/mo GPU (-{best_row['gpu_saved_pct']:.1f}%) at {volume:,} queries/month."
         )
     context_desc = guidance.get("context_summary", f"{len(PRODUCT_CATALOG)} products in PRODUCT_CATALOG")
     insight_lines.append(
@@ -1399,8 +1594,74 @@ def generate_pdf_report(
     for w_ins in wrapped_insights:
         flow.fig.text(0.065, y_ins, w_ins, color="#0F172A", fontsize=8.0, va="top", linespacing=1.26)
         y_ins -= (w_ins.count("\n") + 1) * 0.016 + 0.008
+    flow.y = ins_bottom - 0.018
 
-    with PdfPages(out_path) as pdf:
+    # 7. GPU Hardware Cost & Latency Comparison
+    if report.gpu_cost_comparison:
+        mult = assessment["retry_multiplier"]
+        gpu_rows = []
+        gpu_labels_chart = []
+        gpu_costs_chart = []
+        for g in report.gpu_cost_comparison:
+            res_sec = g["gpu_seconds"] * mult
+            res_call = g["gpu_cost_per_request_usd"] * mult
+            mo_hrs = (res_sec * volume) / 3600.0
+            mo_cost = res_call * volume
+            gpu_rows.append([
+                g["gpu_type"],
+                f"${g['hourly_cost_usd']:.2f}",
+                f"{g['prefill_ms']:.1f}ms",
+                f"{g['decode_ms']:.0f}ms",
+                f"{res_sec:.2f}s",
+                f"${res_call:.6f}",
+                f"{mo_hrs:,.1f}h",
+                f"${mo_cost:,.2f}",
+            ])
+            gpu_labels_chart.append(g["gpu_type"])
+            gpu_costs_chart.append(mo_cost)
+
+        gpu_tbl_h = (len(gpu_rows) + 1) * 0.028 + 0.018
+        gpu_bar_h = max(0.15, len(gpu_rows) * 0.032 + 0.04)
+        sec7_h = gpu_tbl_h + 0.020 + gpu_bar_h
+        flow.section_heading(
+            f"7. GPU HARDWARE COST & LATENCY COMPARISON ({assessment['estimated_turns']} turn(s) @ {volume:,}/mo)",
+            needed_body_h=sec7_h,
+            cont_title=opt_title,
+        )
+        gpu_tbl_bottom = flow.y - gpu_tbl_h
+        ax_gpu_tbl = flow.fig.add_axes([0.05, gpu_tbl_bottom, 0.90, gpu_tbl_h])
+        ax_gpu_tbl.axis("off")
+        gpu_tbl = ax_gpu_tbl.table(
+            cellText=gpu_rows,
+            colLabels=["GPU Hardware", "$/hr", "Prefill", "Decode", "GPU-s/Q", "GPU $/Q", "Mo Hrs", "GPU $/Mo"],
+            colWidths=[0.24, 0.08, 0.10, 0.11, 0.10, 0.13, 0.11, 0.13],
+            loc="upper center",
+            cellLoc="right",
+        )
+        for r in range(len(gpu_rows) + 1):
+            gpu_tbl[(r, 0)].get_text().set_ha("left")
+        _style_pdf_table(gpu_tbl, font_size=7.6)
+        gpu_tbl.scale(1.0, 1.38)
+
+        gpu_bar_bottom = gpu_tbl_bottom - 0.018 - gpu_bar_h
+        ax_gbar = flow.fig.add_axes([0.27, gpu_bar_bottom + 0.028, 0.64, max(0.10, gpu_bar_h - 0.035)])
+        rev_g_labels = list(reversed(gpu_labels_chart))
+        rev_g_costs = list(reversed(gpu_costs_chart))
+        g_colors = ["#0284C7" if report.gpu_type == lbl else "#64748B" for lbl in rev_g_labels]
+        gbars = ax_gbar.barh(rev_g_labels, rev_g_costs, color=g_colors, height=0.55)
+        max_g = max(rev_g_costs or [1.0])
+        ax_gbar.set_xlim(0, max_g * 1.32)
+        ax_gbar.set_xlabel(f"Estimated Monthly GPU Compute Cost (USD at {volume:,} queries/mo)", fontsize=7.8, color="#334155")
+        ax_gbar.tick_params(axis="both", labelsize=7.4, colors="#334155")
+        ax_gbar.spines["top"].set_visible(False)
+        ax_gbar.spines["right"].set_visible(False)
+        ax_gbar.grid(axis="x", linestyle="--", alpha=0.35)
+        for bar, cost in zip(gbars, rev_g_costs):
+            ax_gbar.text(bar.get_width() + max_g * 0.02, bar.get_y() + bar.get_height() / 2,
+                         f"${cost:,.2f}/mo", va="center", fontsize=7.2, fontweight="bold", color="#0F172A")
+        flow.y = gpu_bar_bottom - 0.012
+
+    with plt.rc_context({"text.parse_math": False}), PdfPages(out_path) as pdf:
         flow.finalize(pdf)
 
     return out_path
@@ -1624,166 +1885,236 @@ def _select_kestrel_task(tasks: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         print(f"Task '{raw}' not found. Enter 1-{len(tasks)} or a valid task id.")
 
 
-def main():
-    verifier = PromptCostVerifier()
-    session_history: List[Dict[str, Any]] = []
+def _connect_live_endpoint(
+    endpoint: str,
+    api_key: Optional[str] = None,
+    served_model: Optional[str] = None,
+    gpu_index: int = 0,
+    max_tokens: int = 512,
+) -> Optional[Dict[str, Any]]:
+    """Probes a live Kaggle/vLLM OpenAI-compatible endpoint and returns a live_config dict if reachable."""
+    norm = normalize_endpoint(endpoint)
+    print(f"\nProbing live GPU endpoint: {norm} ...")
+    probe = probe_live_endpoint(norm, api_key=api_key)
+    if not probe["ok"]:
+        print(f"  [Connection Failed] {probe['error']}")
+        print("  Ensure Kaggle vLLM + tunnel is running, or press [L] to enter another URL.")
+        return None
+    served = probe.get("models") or []
+    ver = probe.get("version") or "unknown"
+    chosen_model = served_model or (served[0] if served else None)
+    print(f"  [Connected] server={ver} | served_models={served or ['(unspecified)']}")
+    return {
+        "endpoint": norm,
+        "api_key": api_key,
+        "served_model": chosen_model,
+        "gpu_index": gpu_index,
+        "max_tokens": max_tokens,
+        "server_version": ver,
+        "served_models": served,
+    }
 
-    print("=" * 70)
-    print("              INTERACTIVE PROMPT COST VERIFIER")
-    print("=" * 70)
-    print("Attributes tokens and exact costs across all prompt segments:")
-    print("System, Instructions, Tools, Examples, Retrieved Context, History, and Query.")
-    print(f"\nAvailable catalog models: {', '.join(PRICING_CATALOG.keys())}")
 
-    while True:
-        print("\n" + "-" * 70)
-        print("OPTIONS: [R] Run Example | [h] History | [d] Detail | [e] Export (.pdf/.md) | [q] Quit")
-        for key, eg in PRELOADED_EXAMPLES.items():
-            print(f"  [{key}] {eg['name']} - {eg['description']}")
-        print("-" * 70)
+def _configure_live_endpoint_interactive(current: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Interactive prompt to connect, inspect, or disconnect a live Kaggle/vLLM GPU endpoint."""
+    print("\n--- LIVE GPU ENDPOINT (Kaggle T4 / vLLM) ---")
+    if current:
+        print(f"Currently connected: {current['endpoint']} (model: {current.get('served_model')})")
+    print("Paste your Kaggle tunnel URL (e.g. https://xxxx.trycloudflare.com/v1) or http://localhost:8000/v1.")
+    print("Type 'off' to switch back to offline estimated mode, or press Enter to keep current.")
+    try:
+        raw = input("Endpoint URL: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return current
+    if not raw:
+        return current
+    if raw.lower() in ("off", "none", "disconnect", "local-est"):
+        print("Switched to offline estimated mode.")
+        return None
+    api_key = current.get("api_key") if current else None
+    gpu_index = current.get("gpu_index", 0) if current else 0
+    max_tokens = current.get("max_tokens", 512) if current else 512
+    connected = _connect_live_endpoint(raw, api_key=api_key, gpu_index=gpu_index, max_tokens=max_tokens)
+    return connected if connected is not None else current
 
-        try:
-            choice = input("Select an option (default: 1): ").strip().lower() or "1"
-        except (EOFError, KeyboardInterrupt):
-            print("\nExiting.")
-            break
 
-        if choice in ("q", "quit", "exit"):
-            print("Goodbye!")
-            break
-        elif choice in ("h", "history"):
-            show_session_history(session_history)
-            continue
-        elif choice in ("d", "detail"):
-            view_detailed_run(session_history)
-            continue
-        elif choice in ("e", "export"):
-            export_report(session_history)
-            continue
-        elif choice in ("r", "run"):
-            choice = "1"
-        elif choice in ("k", "kestrel", "benchmark"):
-            choice = "2"
+def _execute_example_run(
+    verifier: PromptCostVerifier,
+    preloaded: Dict[str, Any],
+    session_history: List[Dict[str, Any]],
+    live_config: Optional[Dict[str, Any]] = None,
+    task_override: Optional[str] = None,
+    query_override: Optional[str] = None,
+    export_pdf_path: Optional[Path] = None,
+    ask_download: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Executes one verification run (estimated or live on Kaggle/vLLM), prints report, and saves history."""
+    print(f"\n[Loaded Example: {preloaded['name']}]")
+    model_input = preloaded["model"]
+    volume = preloaded["monthly_requests"]
 
-        preloaded = PRELOADED_EXAMPLES.get(choice)
-        if not preloaded:
-            print("Invalid option. Please select [R], [1], [2], [h], [d], [e], or [q].")
-            continue
-
-        print(f"\n[Loaded Example: {preloaded['name']}]")
-        model_input = preloaded["model"]
-        volume = preloaded["monthly_requests"]
-
-        if preloaded.get("kind") == "kestrel":
-            task = _select_kestrel_task(_load_kestrel_tasks())
+    if preloaded.get("kind") == "kestrel":
+        tasks = _load_kestrel_tasks()
+        if task_override:
+            task = next((t for t in tasks if t["id"].lower() == task_override.lower()), None)
             if not task:
-                continue
+                print(f"Task '{task_override}' not found.")
+                return None
+        elif query_override is not None and tasks:
+            task = tasks[0]
+        else:
+            task = _select_kestrel_task(tasks)
+        if not task:
+            return None
 
-            seg = task["segments"]
-            retrieved_docs = seg.get("retrieved") or []
-            tools_list = seg.get("tools") or []
-            history_data = seg.get("history") or []
-            gold_idx = task.get("gold_doc")
-            gold_title = (
-                retrieved_docs[gold_idx]["title"]
-                if isinstance(gold_idx, int) and 0 <= gold_idx < len(retrieved_docs)
-                else "N/A"
-            )
-            print(
-                f"\nSelected Task '{task['id']}' ({task['workload']}): "
-                f"{len(retrieved_docs)} retrieved docs (gold_doc: {gold_title}), "
-                f"{len(tools_list)} tools, {len(history_data) // 2} history turns."
-            )
+        seg = task["segments"]
+        retrieved_docs = seg.get("retrieved") or []
+        tools_list = seg.get("tools") or []
+        history_data = seg.get("history") or []
+        gold_idx = task.get("gold_doc")
+        gold_title = (
+            retrieved_docs[gold_idx]["title"]
+            if isinstance(gold_idx, int) and 0 <= gold_idx < len(retrieved_docs)
+            else "N/A"
+        )
+        print(
+            f"\nSelected Task '{task['id']}' ({task['workload']}): "
+            f"{len(retrieved_docs)} retrieved docs (gold_doc: {gold_title}), "
+            f"{len(tools_list)} tools, {len(history_data) // 2} history turns."
+        )
 
+        if query_override is not None:
+            query = query_override or task["query"]
+        else:
             try:
                 print(f"\nDefault benchmark query: {task['query']}")
                 query_in = input("Enter query to test (press Enter for default): ").strip()
                 query = query_in if query_in else task["query"]
             except (EOFError, KeyboardInterrupt):
                 print("\nAborted prompt input.")
-                continue
+                return None
 
-            base_output_tokens = _KESTREL_DEFAULT_OUTPUT_TOKENS.get(task["workload"], 40)
-            assessment = assess_kestrel_task(task, query, base_output_tokens)
-            output_tokens = assessment["adjusted_output_tokens"]
+        base_output_tokens = _KESTREL_DEFAULT_OUTPUT_TOKENS.get(task["workload"], 40)
+        assessment = assess_kestrel_task(task, query, base_output_tokens)
+        output_tokens = assessment["adjusted_output_tokens"]
 
-            print("\nCalculating token attribution and costs...")
-            report = verifier.calculate_cost(
-                segments=seg,
-                query=query,
-                model=model_input,
-                expected_output_tokens=output_tokens,
-                monthly_requests=volume,
-            )
-
-            guidance = build_kestrel_guidance(
-                verifier=verifier,
-                model_input=model_input,
-                task=task,
-                query=query,
-                base_output_tokens=base_output_tokens,
-                volume=volume,
-                current_report=report,
-            )
+        if live_config:
+            print(f"\nStreaming live GPU request & scoping scenarios to {live_config['endpoint']} ...")
         else:
-            system = preloaded["system"]
-            instructions = preloaded["instructions"]
-            examples = preloaded["examples"]
-            retrieved = preloaded["retrieved"]
-            history_data = preloaded["history"]
-            base_output_tokens = preloaded["expected_output_tokens"]
+            print("\nCalculating token attribution and costs...")
+        report = _evaluate_prompt(
+            verifier=verifier,
+            segments=seg,
+            query=query,
+            model_input=model_input,
+            expected_output_tokens=output_tokens,
+            volume=volume,
+            live_config=live_config,
+        )
 
-            print("\nLoaded 5-Product Return Policy Knowledge Base:")
-            for idx, prod in enumerate(PRODUCT_CATALOG, 1):
-                print(f"  {idx}. {prod['name']}")
+        guidance = build_kestrel_guidance(
+            verifier=verifier,
+            model_input=model_input,
+            task=task,
+            query=query,
+            base_output_tokens=base_output_tokens,
+            volume=volume,
+            current_report=report,
+            live_config=live_config,
+        )
+    else:
+        system = preloaded["system"]
+        instructions = preloaded["instructions"]
+        examples = preloaded["examples"]
+        retrieved = preloaded["retrieved"]
+        history_data = preloaded["history"]
+        base_output_tokens = preloaded["expected_output_tokens"]
 
+        print("\nLoaded 5-Product Return Policy Knowledge Base:")
+        for idx, prod in enumerate(PRODUCT_CATALOG, 1):
+            print(f"  {idx}. {prod['name']}")
+
+        if query_override is not None:
+            query = query_override or preloaded["query"]
+        else:
             try:
                 print(f"\nDefault customer question: {preloaded['query']}")
                 query_in = input("What is the customer question? (press Enter for default): ").strip()
                 query = query_in if query_in else preloaded["query"]
             except (EOFError, KeyboardInterrupt):
                 print("\nAborted prompt input.")
-                continue
+                return None
 
-            assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
-            output_tokens = assessment["adjusted_output_tokens"]
-            scoped_retrieved, is_scoped = select_retrieved_kb(assessment["matched_products"], retrieved)
-            segments = {
-                "system": system,
-                "instructions": instructions,
-                "examples": examples,
-                "retrieved": scoped_retrieved,
-                "history": history_data,
-            }
+        assessment = assess_query_completeness(query, base_output_tokens, history=history_data)
+        output_tokens = assessment["adjusted_output_tokens"]
+        scoped_retrieved, is_scoped = select_retrieved_kb(assessment["matched_products"], retrieved)
+        segments = {
+            "system": system,
+            "instructions": instructions,
+            "examples": examples,
+            "retrieved": scoped_retrieved,
+            "history": history_data,
+        }
 
+        if live_config:
+            print(f"\nStreaming live GPU request & reframing scenarios to {live_config['endpoint']} ...")
+        else:
             print("\nCalculating token attribution and costs...")
-            report = verifier.calculate_cost(
-                segments=segments,
-                query=query,
-                model=model_input,
-                expected_output_tokens=output_tokens,
-                monthly_requests=volume,
-            )
+        report = _evaluate_prompt(
+            verifier=verifier,
+            segments=segments,
+            query=query,
+            model_input=model_input,
+            expected_output_tokens=output_tokens,
+            volume=volume,
+            live_config=live_config,
+        )
 
-            guidance = build_reframed_guidance(
-                verifier=verifier,
-                model_input=model_input,
-                segments=segments,
-                full_kb=retrieved,
-                is_scoped=is_scoped,
-                query=query,
-                base_output_tokens=base_output_tokens,
-                volume=volume,
-                current_report=report,
-                assessment=assessment,
-            )
-        run_number = len(session_history) + 1
-        now = datetime.now()
-        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
-        file_ts = now.strftime("%Y%m%d_%H%M%S")
-        pdf_filename = f"prompt_cost_report_run_{run_number}_{file_ts}.pdf"
+        guidance = build_reframed_guidance(
+            verifier=verifier,
+            model_input=model_input,
+            segments=segments,
+            full_kb=retrieved,
+            is_scoped=is_scoped,
+            query=query,
+            base_output_tokens=base_output_tokens,
+            volume=volume,
+            current_report=report,
+            assessment=assessment,
+            live_config=live_config,
+        )
 
-        full_report = format_full_report(
+    run_number = len(session_history) + 1
+    now = datetime.now()
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    file_ts = now.strftime("%Y%m%d_%H%M%S")
+    pdf_filename = f"prompt_cost_report_run_{run_number}_{file_ts}.pdf"
+
+    full_report = format_full_report(
+        run_number=run_number,
+        query=query,
+        report=report,
+        assessment=assessment,
+        guidance=guidance,
+        volume=volume,
+        timestamp=timestamp,
+    )
+    markdown_report = format_markdown_report(
+        run_number=run_number,
+        query=query,
+        report=report,
+        assessment=assessment,
+        guidance=guidance,
+        volume=volume,
+        timestamp=timestamp,
+    )
+
+    print(full_report)
+
+    pdf_path: Optional[Path] = None
+    if export_pdf_path is not None:
+        pdf_path = generate_pdf_report(
+            out_path=export_pdf_path,
             run_number=run_number,
             query=query,
             report=report,
@@ -1792,19 +2123,8 @@ def main():
             volume=volume,
             timestamp=timestamp,
         )
-        markdown_report = format_markdown_report(
-            run_number=run_number,
-            query=query,
-            report=report,
-            assessment=assessment,
-            guidance=guidance,
-            volume=volume,
-            timestamp=timestamp,
-        )
-
-        print(full_report)
-
-        pdf_path: Optional[Path] = None
+        print(f"[Saved PDF Report to: {pdf_path}]")
+    elif ask_download:
         try:
             dl_choice = input("\nDo you want to download the report? (y/n): ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -1823,30 +2143,135 @@ def main():
             )
             print(f"[Downloaded PDF Report to: {pdf_path}]")
 
-        # Save to session history
-        run_record = {
-            "run": run_number,
-            "model": report.model,
-            "total_tokens": report.total_prompt_tokens,
-            "output_tokens": output_tokens,
-            "cost_per_request": report.total_cost_per_request,
-            "monthly_cost": report.monthly_projections.get("custom", report.monthly_projections.get("50k", 0.0)),
-            "monthly_volume": volume,
-            "query": (query[:40] + "...") if len(query) > 40 else query,
-            "full_query": query,
-            "segments_tokens": {k: v for k, v in report.tokens_by_segment.items() if v > 0},
-            "report": report,
-            "assessment": assessment,
-            "guidance": guidance,
-            "timestamp": timestamp,
-            "full_report": full_report,
-            "markdown_report": markdown_report,
-            "pdf_filename": pdf_filename,
-            "pdf_path": pdf_path,
-        }
-        session_history.append(run_record)
+    run_record = {
+        "run": run_number,
+        "model": report.model,
+        "total_tokens": report.total_prompt_tokens,
+        "output_tokens": report.expected_output_tokens,
+        "cost_per_request": report.total_cost_per_request,
+        "monthly_cost": report.monthly_projections.get("custom", report.monthly_projections.get("50k", 0.0)),
+        "monthly_volume": volume,
+        "query": (query[:40] + "...") if len(query) > 40 else query,
+        "full_query": query,
+        "segments_tokens": {k: v for k, v in report.tokens_by_segment.items() if v > 0},
+        "report": report,
+        "assessment": assessment,
+        "guidance": guidance,
+        "timestamp": timestamp,
+        "full_report": full_report,
+        "markdown_report": markdown_report,
+        "pdf_filename": pdf_filename,
+        "pdf_path": pdf_path,
+    }
+    session_history.append(run_record)
+    print(f"\n[Saved to session history as Run #{run_record['run']}]")
+    return run_record
 
-        print(f"\n[Saved to session history as Run #{run_record['run']}]")
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Interactive & Live-GPU Prompt Cost Verifier")
+    parser.add_argument("--endpoint", default=os.environ.get("CCV_ENDPOINT"),
+                        help="Live OpenAI-compatible / vLLM endpoint URL (e.g. https://xxxx.trycloudflare.com/v1 or http://localhost:8000/v1)")
+    parser.add_argument("--api-key", default=os.environ.get("CCV_API_KEY"), help="Optional API key for endpoint")
+    parser.add_argument("--served-model", help="Model ID served by the endpoint (auto-detected if omitted)")
+    parser.add_argument("--gpu-index", type=int, default=0, help="Local NVML GPU index when running on GPU host (-1 disables)")
+    parser.add_argument("--max-tokens", type=int, default=512, help="Max output tokens for live GPU generation")
+    parser.add_argument("--example", choices=list(PRELOADED_EXAMPLES.keys()),
+                        help="Run a specific preloaded example non-interactively and exit")
+    parser.add_argument("--task", help="Kestrel task ID when using --example 2 (e.g. qa-01)")
+    parser.add_argument("--query", help="Prompt query to test non-interactively")
+    parser.add_argument("--export-pdf", type=Path, help="Save PDF report directly to this path")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None):
+    args = _parse_args(argv)
+    verifier = PromptCostVerifier()
+    session_history: List[Dict[str, Any]] = []
+    live_config: Optional[Dict[str, Any]] = None
+
+    if args.endpoint:
+        live_config = _connect_live_endpoint(
+            endpoint=args.endpoint,
+            api_key=args.api_key,
+            served_model=args.served_model,
+            gpu_index=args.gpu_index,
+            max_tokens=args.max_tokens,
+        )
+
+    if args.example or args.query or args.export_pdf:
+        key = args.example or "1"
+        preloaded = PRELOADED_EXAMPLES[key]
+        _execute_example_run(
+            verifier=verifier,
+            preloaded=preloaded,
+            session_history=session_history,
+            live_config=live_config,
+            task_override=args.task,
+            query_override=args.query if args.query is not None else "",
+            export_pdf_path=args.export_pdf,
+            ask_download=False,
+        )
+        return
+
+    print("=" * 70)
+    print("              INTERACTIVE PROMPT COST VERIFIER")
+    print("=" * 70)
+    print("Attributes tokens and exact costs across all prompt segments:")
+    print("System, Instructions, Tools, Examples, Retrieved Context, History, and Query.")
+    print(f"\nAvailable catalog models: {', '.join(PRICING_CATALOG.keys())}")
+
+    while True:
+        mode_str = (
+            f"LIVE GPU -> {live_config['endpoint']} ({live_config.get('served_model')})"
+            if live_config
+            else "OFFLINE ESTIMATED (press [L] to connect Kaggle / vLLM live GPU)"
+        )
+        print("\n" + "-" * 70)
+        print(f"MODE   : {mode_str}")
+        print("OPTIONS: [R] Run Example | [L] Live GPU | [h] History | [d] Detail | [e] Export (.pdf/.md) | [q] Quit")
+        for key, eg in PRELOADED_EXAMPLES.items():
+            print(f"  [{key}] {eg['name']} - {eg['description']}")
+        print("-" * 70)
+
+        try:
+            choice = input("Select an option (default: 1): ").strip().lower() or "1"
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            break
+
+        if choice in ("q", "quit", "exit"):
+            print("Goodbye!")
+            break
+        elif choice in ("l", "live", "kaggle"):
+            live_config = _configure_live_endpoint_interactive(live_config)
+            continue
+        elif choice in ("h", "history"):
+            show_session_history(session_history)
+            continue
+        elif choice in ("d", "detail"):
+            view_detailed_run(session_history)
+            continue
+        elif choice in ("e", "export"):
+            export_report(session_history)
+            continue
+        elif choice in ("r", "run"):
+            choice = "1"
+        elif choice in ("k", "kestrel", "benchmark"):
+            choice = "2"
+
+        preloaded = PRELOADED_EXAMPLES.get(choice)
+        if not preloaded:
+            print("Invalid option. Please select [R], [1], [2], [L], [h], [d], [e], or [q].")
+            continue
+
+        _execute_example_run(
+            verifier=verifier,
+            preloaded=preloaded,
+            session_history=session_history,
+            live_config=live_config,
+            ask_download=True,
+        )
 
 
 if __name__ == "__main__":

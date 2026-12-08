@@ -77,6 +77,7 @@ def main(argv=None):
     v_p.add_argument("--system", default="", help="system prompt")
     v_p.add_argument("--retrieved", default="", help="retrieved context / documents")
     v_p.add_argument("--model", default="qwen2.5-7b", help="model name (e.g. qwen2.5-7b, gpt-4o, claude-3-5-sonnet)")
+    v_p.add_argument("--gpu", help="GPU hardware profile (t4, l4, a10g, a100, h100)")
     v_p.add_argument("--output-tokens", type=int, default=150, help="expected output tokens")
 
     args = p.parse_args(argv)
@@ -93,6 +94,7 @@ def main(argv=None):
             query=args.query,
             model=args.model,
             expected_output_tokens=args.output_tokens,
+            gpu=args.gpu,
         )
         print(report.summary())
         return

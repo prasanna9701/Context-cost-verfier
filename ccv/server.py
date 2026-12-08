@@ -70,6 +70,7 @@ class CostVerifierHandler(BaseHTTPRequestHandler):
 
             query = data.get("query", "")
             model = data.get("model", "qwen2.5-7b")
+            gpu = data.get("gpu")
             expected_output_tokens = int(data.get("expected_output_tokens", 150))
             monthly_requests = int(data.get("monthly_requests", 50000))
 
@@ -80,6 +81,7 @@ class CostVerifierHandler(BaseHTTPRequestHandler):
                     model=model,
                     expected_output_tokens=expected_output_tokens,
                     monthly_requests=monthly_requests,
+                    gpu=gpu,
                 )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
